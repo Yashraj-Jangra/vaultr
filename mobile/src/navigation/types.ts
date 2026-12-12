@@ -18,6 +18,7 @@ export type RootStackParamList = {
   Sessions: undefined;
   FolderManager: undefined;
   AutofillSettings: undefined;
+  AppUpdates: undefined;
   Trash: undefined;
   VaultFiltered: {
     title: string;

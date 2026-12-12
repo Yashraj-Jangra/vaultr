@@ -13,11 +13,12 @@ import { SafeAreaView } from "react-native-safe-area-context";
 import * as WebBrowser from "expo-web-browser";
 import * as Clipboard from "expo-clipboard";
 import { useVaultStore } from "../store/vaultStore";
+import { useUpdateStore } from "../store/updateStore";
 import { vaultAlert } from "../store/alertStore";
 import { colors } from "../theme/colors";
 import { getAvatarUri } from "../utils/avatar";
 import { openAutofillSettings } from "../services/autofill";
-import { VAULTR_MOBILE_VERSION, VAULTR_BUILD_NUMBER, getBuildSignature } from "@vaultr/core";
+import { VAULTR_BUILD_CHANNEL, VAULTR_MOBILE_VERSION, VAULTR_BUILD_NUMBER, getBuildSignature, isNewerVersion } from "@vaultr/core";
 import {
   Shield,
   Fingerprint,
@@ -38,6 +39,7 @@ import {
   Info,
   ExternalLink,
   Copy,
+  RefreshCw,
 } from "lucide-react-native";
 
 interface SettingsRowProps {
@@ -45,12 +47,13 @@ interface SettingsRowProps {
   title: string;
   subtitle: string;
   badgeText?: string;
+  badgeVariant?: "default" | "warning";
   isExternal?: boolean;
   onPress?: () => void;
   last?: boolean;
 }
 
-function SettingsRow({ icon, title, subtitle, badgeText, isExternal, onPress, last }: SettingsRowProps) {
+function SettingsRow({ icon, title, subtitle, badgeText, badgeVariant = "default", isExternal, onPress, last }: SettingsRowProps) {
   const Inner = (
     <View style={[styles.row, last && styles.rowLast]}>
       <View style={styles.rowIconWrap}>{icon}</View>
@@ -58,8 +61,8 @@ function SettingsRow({ icon, title, subtitle, badgeText, isExternal, onPress, la
         <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
           <Text style={styles.rowTitle}>{title}</Text>
           {badgeText && (
-            <View style={styles.comingSoonBadge}>
-              <Text style={styles.comingSoonText}>{badgeText}</Text>
+            <View style={[styles.comingSoonBadge, badgeVariant === "warning" && styles.warningBadge]}>
+              <Text style={[styles.comingSoonText, badgeVariant === "warning" && styles.warningBadgeText]}>{badgeText}</Text>
             </View>
           )}
         </View>
@@ -83,13 +86,24 @@ function SettingsRow({ icon, title, subtitle, badgeText, isExternal, onPress, la
 
 export function SettingsScreen({ navigation }: any) {
   const { serverUrl, lock, signOutAccount, accountUser } = useVaultStore();
+  const { latestRelease, hydrate: hydrateUpdates } = useUpdateStore();
   const avatarLetter = (accountUser?.name || accountUser?.email || "V")[0].toUpperCase();
   const [imageError, setImageError] = useState(false);
   const avatarUri = getAvatarUri(accountUser?.image || accountUser?.avatarUrl, serverUrl);
+  const hasUpdate = Boolean(
+    latestRelease &&
+      isNewerVersion(latestRelease.tagName, VAULTR_MOBILE_VERSION, {
+        allowPrerelease: VAULTR_BUILD_CHANNEL !== "stable",
+      })
+  );
 
   useEffect(() => {
     setImageError(false);
   }, [accountUser?.image, accountUser?.avatarUrl]);
+
+  useEffect(() => {
+    hydrateUpdates();
+  }, []);
 
   const handleOpenAutofill = () => {
     if (Platform.OS === "android") {
@@ -321,6 +335,19 @@ export function SettingsScreen({ navigation }: any) {
             />
             <View style={styles.groupDivider} />
             <SettingsRow
+              icon={<RefreshCw size={15} color={hasUpdate ? colors.warning : "#38bdf8"} />}
+              title="Software Updates"
+              subtitle={
+                hasUpdate && latestRelease
+                  ? `Update available: ${latestRelease.tagName}`
+                  : `Current: v${VAULTR_MOBILE_VERSION} • Check GitHub Releases`
+              }
+              badgeText={hasUpdate && latestRelease ? latestRelease.tagName : undefined}
+              badgeVariant={hasUpdate ? "warning" : "default"}
+              onPress={() => navigation.navigate("AppUpdates")}
+            />
+            <View style={styles.groupDivider} />
+            <SettingsRow
               icon={<Info size={15} color="#a1a1aa" />}
               title="VaultR 2026 Mobile"
               subtitle={`v${VAULTR_MOBILE_VERSION} (Build ${VAULTR_BUILD_NUMBER} · Stable)`}
@@ -506,6 +533,14 @@ const styles = StyleSheet.create({
     fontWeight: "700",
     color: "#a1a1aa",
     letterSpacing: 0.4,
+  },
+  warningBadge: {
+    backgroundColor: "rgba(251, 191, 36, 0.14)",
+    borderWidth: 1,
+    borderColor: "rgba(251, 191, 36, 0.3)",
+  },
+  warningBadgeText: {
+    color: "#fbbf24",
   },
   groupDivider: { height: 1, backgroundColor: "#1a1a1a", marginLeft: 58 },
 
