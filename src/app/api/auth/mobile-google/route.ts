@@ -9,6 +9,7 @@ import { getClientIp } from "@/lib/getClientIp";
 import { trackSession } from "@/lib/sessionMeta";
 import { randomUUID, randomBytes } from "crypto";
 import { z } from "zod";
+import { VAULTR_SESSION_EXPIRES_IN_MS } from "@vaultr/core";
 
 const MobileGoogleBodySchema = z.union([
   z.object({
@@ -40,7 +41,7 @@ interface GoogleTokenInfo {
  * Verifies a Google ID token from Expo / native mobile clients directly,
  * or exchanges a PKCE authorization code with Google using server credentials.
  * Validates the Google account, creates or finds the user and account records,
- * and issues a fresh 7-day session token.
+ * and issues a fresh 30-day session token.
  *
  * Eliminates website browser redirects, custom tab web pages, and cookie state mismatches.
  */
@@ -287,10 +288,10 @@ export async function POST(req: NextRequest) {
       finalAvatarUrl = picture;
     }
 
-    // 7. Generate a 7-day session token compatible with Better Auth bearer plugin
+    // 7. Generate a 30-day session token compatible with Better Auth bearer plugin
     const sessionId = randomUUID();
     const sessionToken = randomBytes(32).toString("hex");
-    const expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000); // 7 days
+    const expiresAt = new Date(Date.now() + VAULTR_SESSION_EXPIRES_IN_MS); // 30 days
 
     await db.insert(sessionTable).values({
       id: sessionId,

@@ -1,4 +1,20 @@
-## Current Session: GitHub Releases Update Checker & Direct Download (2026-12-13) · Branch: `dev`
+## Current Session: Session Lifetime & Idle Expiry Increase to 30 Days (2026-12-13) · Branch: `dev`
+
+### ✅ What Was Done
+- **Centralized Session Lifetime Constants (`packages/core/src/version.ts`)**:
+  - Defined `VAULTR_SESSION_DURATION_DAYS = 30`, `VAULTR_SESSION_EXPIRES_IN_SECONDS`, `VAULTR_SESSION_EXPIRES_IN_MS`, and `VAULTR_SESSION_UPDATE_AGE_SECONDS` as single source of truth.
+- **Backend Authentication & Idle Cutoff (`src/`)**:
+  - `src/lib/auth/auth.ts`: Increased Better Auth `session.expiresIn` from 7 days to 30 days (`VAULTR_SESSION_EXPIRES_IN_SECONDS`) with daily token refresh (`VAULTR_SESSION_UPDATE_AGE_SECONDS`).
+  - `src/app/api/auth/mobile-google/route.ts`: Increased native Google OAuth Bearer token expiration from 7 days to 30 days (`VAULTR_SESSION_EXPIRES_IN_MS`).
+  - `src/lib/sessionMeta.ts`: Extended `getUserSessions` `IDLE_CUTOFF` filter from 14 days to 30 days (`VAULTR_SESSION_EXPIRES_IN_MS`).
+- **Cross-Platform UI Copy Parity**:
+  - `src/app/settings/security/page.tsx`: Updated Sessions & Devices description to 30 days (`VAULTR_SESSION_DURATION_DAYS`).
+  - `mobile/src/screens/settings/SessionsScreen.tsx`: Updated fallback `expiresAt` (`VAULTR_SESSION_EXPIRES_IN_MS`) and info banner copy to 30 days.
+  - `extension/src/popup/SettingsScreen.tsx`: Updated Active Sessions footer copy to explicitly note 30-day idle expiry.
+
+---
+
+## Prior Session: GitHub Releases Update Checker & Direct Download (2026-12-13) · Branch: `dev`
 
 ### ✅ What Was Done
 - **Shared GitHub Releases Updater (`packages/core/`)**:

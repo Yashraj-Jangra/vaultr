@@ -31,6 +31,7 @@ import {
 } from "lucide-react";
 import { useSession } from "@/lib/auth/auth-client";
 import { saveVaultSession } from "@/hooks/useVaultSession";
+import { VAULTR_SESSION_DURATION_DAYS } from "@vaultr/core";
 
 // ── Shared sub-components ────────────────────────────────────────────────────
 
@@ -666,7 +667,7 @@ export default function SecuritySettingsPage() {
       {/* ── Sessions & Devices ───────────────────────────────────────────── */}
       <Section
         title="Sessions & Devices"
-        description="All active sessions for your account. Sessions idle for more than 14 days are auto-removed."
+        description={`All active sessions for your account. Sessions idle for more than ${VAULTR_SESSION_DURATION_DAYS} days are auto-removed.`}
       >
         <div className="space-y-4">
           {/* Header row with actions */}
