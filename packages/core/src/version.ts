@@ -3,12 +3,23 @@
  * Synchronized across Web App, Browser Extension, Mobile App, and Core Libraries.
  */
 
-export const VAULTR_VERSION = "0.2.13";
-export const VAULTR_MOBILE_VERSION = "0.2.13";
+export const VAULTR_VERSION = "0.2.14";
+export const VAULTR_MOBILE_VERSION = "0.2.14";
 export const VAULTR_RELEASE_YEAR = "2026";
 export const VAULTR_EDITION = "VaultR 2026";
-export const VAULTR_BUILD_NUMBER = "2026.11.23";
+export const VAULTR_BUILD_NUMBER = "2026.12.13";
 export const VAULTR_BUILD_CHANNEL: "stable" | "preview" | "nightly" = "stable";
+
+export const VAULTR_GITHUB_REPO_OWNER = "Yashraj-Jangra";
+export const VAULTR_GITHUB_REPO_NAME = "vaultr";
+export const VAULTR_GITHUB_REPO_SLUG = `${VAULTR_GITHUB_REPO_OWNER}/${VAULTR_GITHUB_REPO_NAME}`;
+export const VAULTR_GITHUB_REPO_URL = `https://github.com/${VAULTR_GITHUB_REPO_SLUG}`;
+export const VAULTR_GITHUB_RELEASES_URL = `${VAULTR_GITHUB_REPO_URL}/releases`;
+export const VAULTR_GITHUB_LATEST_RELEASE_API = `https://api.github.com/repos/${VAULTR_GITHUB_REPO_SLUG}/releases/latest`;
+
+export const VAULTR_UPDATE_CHECK_TIMEOUT_MS = 8_000;
+export const VAULTR_UPDATE_CHECK_COOLDOWN_MS = 6 * 60 * 60 * 1000; // 6 hours
+export const VAULTR_UPDATE_PROMPT_SNOOZE_MS = 24 * 60 * 60 * 1000; // 24 hours
 
 export const VAULTR_CRYPTO_SPEC = {
   algorithm: "AES-256-GCM",
@@ -21,7 +32,8 @@ export const VAULTR_CRYPTO_SPEC = {
 } as const;
 
 export const VAULTR_OFFICIAL_LINKS = {
-  github: "https://github.com",
+  github: VAULTR_GITHUB_REPO_URL,
+  releases: VAULTR_GITHUB_RELEASES_URL,
   docs: "/docs",
   changelog: "/changelog",
   security: "/security",

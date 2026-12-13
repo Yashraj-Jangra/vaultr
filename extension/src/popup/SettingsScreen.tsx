@@ -32,13 +32,23 @@ import {
   Sparkles,
   Moon,
   Sun,
+  Download,
+  CheckCircle2,
 } from "lucide-react";
 import { AccountInfo, resolveAvatarUrl } from "./App";
 import {
   VAULTR_EDITION,
   VAULTR_VERSION,
   VAULTR_BUILD_NUMBER,
+  VAULTR_BUILD_CHANNEL,
   VAULTR_CRYPTO_SPEC,
+  VAULTR_GITHUB_RELEASES_URL,
+  VAULTR_UPDATE_CHECK_COOLDOWN_MS,
+  GithubReleaseInfo,
+  checkGithubReleaseUpdate,
+  formatReleaseAssetSize,
+  isNewerVersion,
+  isTrustedGithubReleaseUrl,
   isPlatformAuthenticatorAvailable,
   enrollBiometricUnlock,
 } from "@vaultr/core";
@@ -332,6 +342,73 @@ export function SettingsScreen({
   // About section state
   const [url, setUrl] = useState(serverUrl);
   const [saved, setSaved] = useState(false);
+  const [updateChecking, setUpdateChecking] = useState(false);
+  const [latestRelease, setLatestRelease] = useState<GithubReleaseInfo | null>(null);
+  const [updateLastChecked, setUpdateLastChecked] = useState<number | null>(null);
+  const [updateEtag, setUpdateEtag] = useState<string | null>(null);
+  const [updateError, setUpdateError] = useState<string | null>(null);
+
+  const hasExtUpdate = Boolean(
+    latestRelease &&
+      isNewerVersion(latestRelease.tagName, VAULTR_VERSION, {
+        allowPrerelease: VAULTR_BUILD_CHANNEL !== "stable",
+      })
+  );
+
+  const runExtUpdateCheck = useCallback(
+    async (force = false, cachedEtag?: string | null, cachedCheckedAt?: number | null) => {
+      const effectiveCheckedAt = cachedCheckedAt ?? updateLastChecked;
+      if (
+        !force &&
+        effectiveCheckedAt &&
+        Date.now() - effectiveCheckedAt < VAULTR_UPDATE_CHECK_COOLDOWN_MS
+      ) {
+        return;
+      }
+      setUpdateChecking(true);
+      setUpdateError(null);
+      const res = await checkGithubReleaseUpdate({
+        currentVersion: VAULTR_VERSION,
+        etag: force ? null : cachedEtag ?? updateEtag,
+        allowPrerelease: VAULTR_BUILD_CHANNEL !== "stable",
+      });
+      setUpdateChecking(false);
+
+      if (res.status === "not-modified") {
+        setUpdateLastChecked(res.checkedAt);
+        if (typeof chrome !== "undefined" && chrome.storage?.local) {
+          chrome.storage.local.get(["vaultr_ext_update_cache_v1"], (cur) => {
+            chrome.storage.local.set({
+              vaultr_ext_update_cache_v1: {
+                ...(cur?.vaultr_ext_update_cache_v1 || {}),
+                lastCheckedAt: res.checkedAt,
+              },
+            });
+          });
+        }
+        return;
+      }
+
+      if (res.status === "update-available" || res.status === "up-to-date") {
+        setLatestRelease(res.release);
+        setUpdateLastChecked(res.checkedAt);
+        if (res.etag) setUpdateEtag(res.etag);
+        if (typeof chrome !== "undefined" && chrome.storage?.local) {
+          chrome.storage.local.set({
+            vaultr_ext_update_cache_v1: {
+              lastCheckedAt: res.checkedAt,
+              etag: res.etag || null,
+              latestRelease: res.release,
+            },
+          });
+        }
+        return;
+      }
+
+      setUpdateError(res.message);
+    },
+    [updateLastChecked, updateEtag]
+  );
 
   useEffect(() => {
     if (typeof chrome !== "undefined" && chrome.storage?.local) {
@@ -351,6 +428,7 @@ export function SettingsScreen({
           "vaultr_default_manager",
           "vaultr_autocopy_2fa",
           "vaultr_popup_width",
+          "vaultr_ext_update_cache_v1",
         ],
         async (res) => {
           if (res.autofill_enabled !== undefined) setAutofillEnabled(res.autofill_enabled !== false);
@@ -386,6 +464,19 @@ export function SettingsScreen({
             setPopupWidth(res.vaultr_popup_width as PopupWidth);
             applyPopupWidth(res.vaultr_popup_width as PopupWidth);
           }
+          const updateCache = res.vaultr_ext_update_cache_v1 as
+            | { lastCheckedAt?: number; etag?: string | null; latestRelease?: GithubReleaseInfo | null }
+            | undefined;
+          if (updateCache?.latestRelease) {
+            setLatestRelease(updateCache.latestRelease);
+          }
+          if (typeof updateCache?.lastCheckedAt === "number") {
+            setUpdateLastChecked(updateCache.lastCheckedAt);
+          }
+          if (updateCache?.etag) {
+            setUpdateEtag(updateCache.etag);
+          }
+          runExtUpdateCheck(false, updateCache?.etag || null, updateCache?.lastCheckedAt || null);
 
           const avail = await isPlatformAuthenticatorAvailable();
           setBiometricsSupported(avail);
@@ -657,6 +748,15 @@ export function SettingsScreen({
     await onUpdateServerUrl(url);
     setSaved(true);
     setTimeout(() => setSaved(false), 2000);
+  };
+
+  const openExternalReleaseUrl = (rawUrl?: string | null) => {
+    const target = rawUrl && isTrustedGithubReleaseUrl(rawUrl) ? rawUrl : VAULTR_GITHUB_RELEASES_URL;
+    if (typeof chrome !== "undefined" && chrome.tabs) {
+      chrome.tabs.create({ url: target });
+    } else {
+      window.open(target, "_blank", "noopener,noreferrer");
+    }
   };
 
   const openSite = (path = "") => {
@@ -1070,8 +1170,30 @@ export function SettingsScreen({
                   <Info size={17} />
                 </div>
                 <div className="mobile-settings-text">
-                  <div className="mobile-settings-title">About VaultR & Resources</div>
-                  <div className="mobile-settings-sub">Version specs, server connection & official guides</div>
+                  <div className="mobile-settings-title" style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                    <span>About VaultR & Resources</span>
+                    {hasExtUpdate && latestRelease && (
+                      <span
+                        style={{
+                          fontSize: 9.5,
+                          fontWeight: 700,
+                          padding: "1px 6px",
+                          borderRadius: 5,
+                          background: "rgba(245, 158, 11, 0.14)",
+                          color: "#fbbf24",
+                          border: "1px solid rgba(245, 158, 11, 0.3)",
+                          fontFamily: "monospace",
+                        }}
+                      >
+                        {latestRelease.tagName}
+                      </span>
+                    )}
+                  </div>
+                  <div className="mobile-settings-sub">
+                    {hasExtUpdate && latestRelease
+                      ? `Update ${latestRelease.tagName} available • Download & release notes`
+                      : "Version specs, updates, server connection & guides"}
+                  </div>
                 </div>
                 <ChevronRight size={15} style={{ color: "var(--neutral-500)", flexShrink: 0 }} />
               </div>
@@ -1783,7 +1905,108 @@ export function SettingsScreen({
                   </div>
                 </div>
 
-                {/* 2. Server Connection */}
+                {/* 2. Software Updates (GitHub Releases) */}
+                <div>
+                  <div className="section-label" style={{ marginBottom: 6, padding: "0 2px" }}>
+                    SOFTWARE UPDATES
+                  </div>
+                  <div
+                    style={{
+                      padding: 12,
+                      borderRadius: 12,
+                      background: "var(--surface)",
+                      border: hasExtUpdate
+                        ? "1px solid rgba(245, 158, 11, 0.32)"
+                        : "1px solid var(--border)",
+                      display: "flex",
+                      flexDirection: "column",
+                      gap: 10,
+                    }}
+                  >
+                    <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                      <div style={{ display: "flex", alignItems: "center", gap: 7, minWidth: 0 }}>
+                        {hasExtUpdate ? (
+                          <Download size={14} style={{ color: "#fbbf24", flexShrink: 0 }} />
+                        ) : updateError ? (
+                          <AlertCircle size={14} style={{ color: "#fbbf24", flexShrink: 0 }} />
+                        ) : (
+                          <CheckCircle2 size={14} style={{ color: "#10b981", flexShrink: 0 }} />
+                        )}
+                        <div style={{ minWidth: 0 }}>
+                          <div style={{ fontSize: 12.5, fontWeight: 600, color: "var(--neutral-100)" }}>
+                            {updateChecking
+                              ? "Checking GitHub Releases..."
+                              : hasExtUpdate && latestRelease
+                              ? `Update Ready: ${latestRelease.tagName}`
+                              : updateError
+                              ? "Update Check Unavailable"
+                              : `Up to Date (v${VAULTR_VERSION})`}
+                          </div>
+                          <div style={{ fontSize: 11, color: "var(--neutral-500)", marginTop: 1 }}>
+                            {hasExtUpdate && latestRelease
+                              ? `Installed v${VAULTR_VERSION} • ${latestRelease.title}`
+                              : updateError
+                              ? updateError
+                              : updateLastChecked
+                              ? `Checked ${new Date(updateLastChecked).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}`
+                              : "Check GitHub Releases for newer builds"}
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+
+                    <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                      {hasExtUpdate && latestRelease?.extensionAsset && (
+                        <button
+                          className="btn btn-primary"
+                          style={{ width: "100%", height: 34, justifyContent: "center", fontSize: 12, borderRadius: 9 }}
+                          onClick={() => openExternalReleaseUrl(latestRelease.extensionAsset?.downloadUrl)}
+                        >
+                          <Download size={13} style={{ marginRight: 6 }} />
+                          Download Extension ZIP
+                          {latestRelease.extensionAsset.sizeBytes > 0
+                            ? ` (${formatReleaseAssetSize(latestRelease.extensionAsset.sizeBytes)})`
+                            : ""}
+                        </button>
+                      )}
+                      {hasExtUpdate && latestRelease?.apkAsset && (
+                        <button
+                          className="btn btn-ghost"
+                          style={{ width: "100%", height: 32, justifyContent: "center", fontSize: 11.5, borderRadius: 8 }}
+                          onClick={() => openExternalReleaseUrl(latestRelease.apkAsset?.downloadUrl)}
+                        >
+                          <Smartphone size={12} style={{ marginRight: 5 }} />
+                          Download Android APK ({formatReleaseAssetSize(latestRelease.apkAsset.sizeBytes)})
+                        </button>
+                      )}
+                      <div style={{ display: "flex", gap: 6 }}>
+                        <button
+                          className="btn btn-ghost"
+                          disabled={updateChecking}
+                          style={{ flex: 1, height: 32, justifyContent: "center", fontSize: 11.5, borderRadius: 8 }}
+                          onClick={() => runExtUpdateCheck(true)}
+                        >
+                          <RefreshCw
+                            size={12}
+                            style={{ marginRight: 5 }}
+                            className={updateChecking ? "animate-spin" : undefined}
+                          />
+                          {updateChecking ? "Checking..." : "Check for Updates"}
+                        </button>
+                        <button
+                          className="btn btn-ghost"
+                          style={{ flex: 1, height: 32, justifyContent: "center", fontSize: 11.5, borderRadius: 8 }}
+                          onClick={() => openExternalReleaseUrl(latestRelease?.htmlUrl || VAULTR_GITHUB_RELEASES_URL)}
+                        >
+                          <ExternalLink size={12} style={{ marginRight: 5 }} />
+                          GitHub Releases
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+
+                {/* 3. Server Connection */}
                 <div>
                   <div className="section-label" style={{ marginBottom: 4, padding: "0 2px" }}>
                     SERVER CONNECTION
