@@ -33,8 +33,21 @@ interface Release {
 
 const RELEASES: Release[] = [
   {
-    version: "v0.2.13",
+    version: "v0.2.14",
     isLatest: true,
+    codename: "GitHub Releases Update Engine & Direct APK Handoff",
+    date: "December 13, 2026",
+    tagline: "Automated GitHub Releases Checking, Sleek Update Prompt Modal, Software Updates Settings Page & Cross-Client Parity",
+    changes: [
+      { type: "feature", text: "Shared GitHub Releases Engine: Added SemVer 2.0 comparison, ETag conditional polling, release asset prioritization, and strict HTTPS GitHub URL verification in @vaultr/core." },
+      { type: "mobile", text: "Sleek Update Available Modal: Non-intrusive post-unlock popup showing version delta, release highlights, Remind Later snooze, and per-version skip controls." },
+      { type: "mobile", text: "Software Updates Settings Screen: Dedicated page showing installed build metadata, last checked timestamp, release notes, manual check trigger, and direct external browser APK download via native Linking." },
+      { type: "extension", text: "Extension About Updates: Added GitHub Releases update detection, cached notification badge, and direct ZIP/APK download actions inside About VaultR & Resources." },
+      { type: "feature", text: "Web About Releases Check: Added live latest GitHub Release check and direct APK/Releases links on /settings/about." },
+    ],
+  },
+  {
+    version: "v0.2.13",
     codename: "Android 15 Passkeys & Rate Limit Hardening",
     date: "November 23, 2026",
     tagline: "Native Android 14/15 FIDO2 Passkeys, Credential Manager Auto-Ingestion, Zero-Loop API Rate Limiting & Mobile Keyboard Inset Parity",

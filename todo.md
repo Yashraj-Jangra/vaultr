@@ -1,4 +1,28 @@
-## Current Session: Rate Limiting Middleware Hardening & Mobile Keyboard Input Occlusion Fix (2026-11-23) · Branch: `dev`
+## Current Session: GitHub Releases Update Checker & Direct Download (2026-12-13) · Branch: `dev`
+
+### ✅ What Was Done
+- **Shared GitHub Releases Updater (`packages/core/`)**:
+  - `packages/core/src/version.ts`: Centralized repository constants (`VAULTR_GITHUB_REPO_SLUG`, `VAULTR_GITHUB_RELEASES_URL`, `VAULTR_GITHUB_LATEST_RELEASE_API`), timeout/cooldown/snooze constants, and updated `VAULTR_OFFICIAL_LINKS.github` + `releases`.
+  - `packages/core/src/updates.ts`: Implemented SemVer 2.0 comparison (`parseSemVer`, `compareSemVer`, `isNewerVersion`), conditional ETag-aware `checkGithubReleaseUpdate()`, GitHub asset matcher (`apkAsset` prioritizing release APKs, `extensionAsset` for zip), release markdown highlight sanitizer (`extractReleaseHighlights`), and HTTPS host allowlist verification (`isTrustedGithubReleaseUrl`).
+- **Mobile Update Experience (`mobile/`)**:
+  - `mobile/src/services/updates.ts` & `mobile/src/store/updateStore.ts`: Added AsyncStorage caching (`vaultr_update_cache_v1`) with 6h automatic check cooldown, ETag conditional checks, 24h prompt snooze, version skip persistence, and direct external browser launching via `Linking.openURL` (avoiding in-app custom tab download interference).
+  - `mobile/src/components/UpdateAvailableModal.tsx`: Built Reanimated post-unlock modal following VaultR's card-free dark design system (`#09090b`, `system-update_pc33` illustration with amber glow, version delta badge, release highlights, primary direct **Download APK** CTA, secondary **View on GitHub Releases** button, **Remind Later** / **Skip** dismissal).
+  - `mobile/src/screens/settings/AppUpdatesScreen.tsx`, `mobile/src/screens/SettingsScreen.tsx`, `mobile/src/navigation/RootNavigator.tsx`, `mobile/src/navigation/types.ts`: Added dedicated **Software Updates** screen under `SYSTEM & ABOUT` showing current build metadata, last checked timestamp, release notes, manual check trigger, direct browser APK download, and GitHub Releases link; wired automatic background check post-unlock (`isAuthenticated && isUnlocked`, excluding active `ItemForm` / `AppUpdates` routes).
+- **Extension & Web Parity (`extension/` & `src/`)**:
+  - `extension/src/popup/SettingsScreen.tsx`: Added live GitHub Releases check inside **About VaultR & Resources** with `vaultr_ext_update_cache_v1` caching, amber update badge on Settings row, and direct ZIP/APK/Releases tab triggers using theme CSS variables.
+  - `src/app/settings/about/page.tsx`: Added **Check Updates** bar in Product & Build plus direct **GitHub Releases** & **Source Repository** cards in Resources & Links.
+- **Universal Version Bump & Release Prep (`v0.2.14`)**:
+  - Synchronized `packages/core/src/version.ts` (`0.2.14`, build `2026.12.13`) and all manifests (`package.json`, `package-lock.json`, `packages/core/package.json`, `extension/package.json`, `extension/manifest.json`, `mobile/package.json`, `mobile/app.json`, `mobile/android/app/build.gradle` `versionCode 14`).
+  - Added `v0.2.14` entry to `src/app/changelog/page.tsx` and updated `README.md` badge to `v0.2.14`.
+- **Verification Gate**:
+  - `npm run build --prefix packages/core`: Succeeded cleanly.
+  - `npm run build --prefix extension`: Webpack 5 production bundle compiled cleanly.
+  - `npx tsc --noEmit` (Next.js root) & `npx --prefix mobile tsc --noEmit -p mobile/tsconfig.json`: 0 errors.
+  - Verified SemVer comparator, URL allowlist, release highlight parser, live `api.github.com` check (`v0.2.13`), simulated older client detection (`0.2.12` -> `update-available`), and `304 Not Modified` ETag caching via scratch harness (`ALL_UPDATE_VERIFICATION_CHECKS_PASSED`).
+
+---
+
+## Prior Session: Rate Limiting Middleware Hardening & Mobile Keyboard Input Occlusion Fix (2026-11-23) · Branch: `dev`
 
 ### ✅ What Was Done
 - **Root-Cause Diagnostic & Remediation of 429 "Too Many Requests" Error on Vault Unlock**:
@@ -34,6 +58,15 @@
   - `npx tsc --noEmit` (mobile workspace): 0 errors.
   - `npm run build --prefix packages/core`: Succeeded cleanly.
   - `npm run build --prefix extension`: Webpack 5 compiled successfully.
+- **Universal Version Bump & Ecosystem Parity (v0.2.13)**:
+  - Synchronized `packages/core/src/version.ts` to `0.2.13` (versionCode `13`).
+  - Synchronized `package.json`, `packages/core/package.json`, `mobile/package.json`, `mobile/app.json`, `mobile/android/app/build.gradle`, `extension/package.json`, and `extension/manifest.json`.
+  - Added release notes to `src/app/changelog/page.tsx` and updated `README.md` badge.
+- **Release Packaging & GitHub Release Publication**:
+  - Built production browser extension package: `extension/vaultr-extension.zip` (1.7 MB).
+  - Built standalone signed Android release APK: `mobile/android/app/build/outputs/apk/release/vaultr-v0.2.13-release.apk` (146.7 MB).
+  - Merged PR #23 into `main` and fast-forward merged back to `dev`.
+  - Created and published GitHub Release `v0.2.13` with both assets and SHA-256 checksums attached: https://github.com/Yashraj-Jangra/vaultr/releases/tag/v0.2.13.
 
 ---
 
