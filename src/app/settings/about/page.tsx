@@ -13,6 +13,10 @@ import {
   History,
   LifeBuoy,
   Shield,
+  RefreshCw,
+  Download,
+  AlertCircle,
+  GitBranch,
 } from "lucide-react";
 import {
   VAULTR_EDITION,
@@ -20,7 +24,13 @@ import {
   VAULTR_BUILD_NUMBER,
   VAULTR_BUILD_CHANNEL,
   VAULTR_CRYPTO_SPEC,
+  VAULTR_GITHUB_RELEASES_URL,
+  VAULTR_GITHUB_REPO_URL,
+  GithubReleaseInfo,
+  checkGithubReleaseUpdate,
+  formatReleaseAssetSize,
   getBuildSignature,
+  isNewerVersion,
 } from "@vaultr/core";
 import { useTheme } from "@/context/ThemeContext";
 
@@ -61,6 +71,31 @@ export default function AboutSettingsPage() {
   const [copied, setCopied] = useState(false);
   const [subtleCryptoOk, setSubtleCryptoOk] = useState<boolean>(true);
   const [clientPlatform, setClientPlatform] = useState<string>("Web Browser");
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [latestRelease, setLatestRelease] = useState<GithubReleaseInfo | null>(null);
+  const [updateError, setUpdateError] = useState<string | null>(null);
+
+  const hasWebUpdate = Boolean(
+    latestRelease &&
+      isNewerVersion(latestRelease.tagName, VAULTR_VERSION, {
+        allowPrerelease: VAULTR_BUILD_CHANNEL !== "stable",
+      })
+  );
+
+  const handleCheckUpdates = async () => {
+    setCheckingUpdate(true);
+    setUpdateError(null);
+    const res = await checkGithubReleaseUpdate({
+      currentVersion: VAULTR_VERSION,
+      allowPrerelease: VAULTR_BUILD_CHANNEL !== "stable",
+    });
+    setCheckingUpdate(false);
+    if (res.status === "update-available" || res.status === "up-to-date") {
+      setLatestRelease(res.release);
+    } else if (res.status === "rate-limited" || res.status === "error") {
+      setUpdateError(res.message);
+    }
+  };
 
   useEffect(() => {
     // Check SubtleCrypto
@@ -153,6 +188,74 @@ export default function AboutSettingsPage() {
               <div className="p-3 rounded-lg bg-neutral-950/60 border border-neutral-800/80">
                 <span className="text-[10px] text-neutral-500 uppercase tracking-wider block font-sans">Channel</span>
                 <span className="text-neutral-200 font-semibold uppercase">{VAULTR_BUILD_CHANNEL}</span>
+              </div>
+            </div>
+
+            {/* GitHub Releases Update Check */}
+            <div className="pt-4 border-t border-neutral-800/60 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="flex items-start gap-2.5">
+                {hasWebUpdate ? (
+                  <Download className="w-4 h-4 text-amber-400 mt-0.5 shrink-0" />
+                ) : updateError ? (
+                  <AlertCircle className="w-4 h-4 text-amber-400 mt-0.5 shrink-0" />
+                ) : (
+                  <ShieldCheck className="w-4 h-4 text-emerald-400 mt-0.5 shrink-0" />
+                )}
+                <div>
+                  <p className="text-[13px] font-medium text-neutral-200">
+                    {checkingUpdate
+                      ? "Checking GitHub Releases..."
+                      : hasWebUpdate && latestRelease
+                      ? `New Release Available: ${latestRelease.tagName}`
+                      : updateError
+                      ? "Could not reach GitHub Releases"
+                      : latestRelease
+                      ? `Up to date (${latestRelease.tagName})`
+                      : "GitHub Releases Updates"}
+                  </p>
+                  <p className="text-[11.5px] text-neutral-500 mt-0.5">
+                    {updateError
+                      ? updateError
+                      : hasWebUpdate && latestRelease
+                      ? latestRelease.title
+                      : `Check for newer VaultR web, extension, and Android APK builds.`}
+                  </p>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                <button
+                  onClick={handleCheckUpdates}
+                  disabled={checkingUpdate}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-[12px] font-medium border border-neutral-700 bg-neutral-800/80 text-neutral-200 hover:bg-neutral-700 hover:text-white transition-colors cursor-pointer disabled:opacity-60"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${checkingUpdate ? "animate-spin" : ""}`} />
+                  <span>{checkingUpdate ? "Checking..." : "Check Updates"}</span>
+                </button>
+
+                {hasWebUpdate && latestRelease?.apkAsset && (
+                  <a
+                    href={latestRelease.apkAsset.downloadUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-[12px] font-semibold bg-neutral-100 text-neutral-900 hover:bg-white transition-colors"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    <span>
+                      APK ({formatReleaseAssetSize(latestRelease.apkAsset.sizeBytes)})
+                    </span>
+                  </a>
+                )}
+
+                <a
+                  href={latestRelease?.htmlUrl || VAULTR_GITHUB_RELEASES_URL}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-[12px] font-medium border border-neutral-800 bg-neutral-900/60 text-neutral-300 hover:bg-neutral-800 hover:text-white transition-colors"
+                >
+                  <span>Releases</span>
+                  <ExternalLink className="w-3 h-3" />
+                </a>
               </div>
             </div>
           </div>
@@ -257,6 +360,38 @@ export default function AboutSettingsPage() {
             </div>
             <ExternalLink className="w-3.5 h-3.5 text-neutral-600 group-hover:text-neutral-300 transition-colors" />
           </Link>
+
+          <a
+            href={VAULTR_GITHUB_RELEASES_URL}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="p-4 rounded-xl border border-neutral-800/80 bg-neutral-900/40 hover:bg-neutral-800/60 hover:border-neutral-700 transition-colors flex items-center justify-between group"
+          >
+            <div className="flex items-center gap-3">
+              <Download className="w-4 h-4 text-amber-400" />
+              <div>
+                <span className="text-[13px] font-medium text-neutral-200 block">GitHub Releases</span>
+                <span className="text-[11px] text-neutral-500">Download Android APK & Extension</span>
+              </div>
+            </div>
+            <ExternalLink className="w-3.5 h-3.5 text-neutral-600 group-hover:text-neutral-300 transition-colors" />
+          </a>
+
+          <a
+            href={VAULTR_GITHUB_REPO_URL}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="p-4 rounded-xl border border-neutral-800/80 bg-neutral-900/40 hover:bg-neutral-800/60 hover:border-neutral-700 transition-colors flex items-center justify-between group"
+          >
+            <div className="flex items-center gap-3">
+              <GitBranch className="w-4 h-4 text-neutral-300" />
+              <div>
+                <span className="text-[13px] font-medium text-neutral-200 block">Source Repository</span>
+                <span className="text-[11px] text-neutral-500">Inspect source code on GitHub</span>
+              </div>
+            </div>
+            <ExternalLink className="w-3.5 h-3.5 text-neutral-600 group-hover:text-neutral-300 transition-colors" />
+          </a>
         </div>
       </Section>
     </div>
