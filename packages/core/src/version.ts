@@ -21,6 +21,11 @@ export const VAULTR_UPDATE_CHECK_TIMEOUT_MS = 8_000;
 export const VAULTR_UPDATE_CHECK_COOLDOWN_MS = 6 * 60 * 60 * 1000; // 6 hours
 export const VAULTR_UPDATE_PROMPT_SNOOZE_MS = 24 * 60 * 60 * 1000; // 24 hours
 
+export const VAULTR_SESSION_DURATION_DAYS = 30;
+export const VAULTR_SESSION_EXPIRES_IN_SECONDS = 60 * 60 * 24 * VAULTR_SESSION_DURATION_DAYS;
+export const VAULTR_SESSION_EXPIRES_IN_MS = VAULTR_SESSION_EXPIRES_IN_SECONDS * 1000;
+export const VAULTR_SESSION_UPDATE_AGE_SECONDS = 60 * 60 * 24; // refresh token daily while active
+
 export const VAULTR_CRYPTO_SPEC = {
   algorithm: "AES-256-GCM",
   kdf: "PBKDF2-SHA-256",

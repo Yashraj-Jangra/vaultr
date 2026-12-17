@@ -17,6 +17,10 @@ import * as schema from "@/db/schema";
 import { user as userTable, configSystem } from "@/db/schema";
 import { eq } from "drizzle-orm";
 import * as os from "os";
+import {
+  VAULTR_SESSION_EXPIRES_IN_SECONDS,
+  VAULTR_SESSION_UPDATE_AGE_SECONDS,
+} from "@vaultr/core";
 
 // ── Trusted Origins ──────────────────────────────────────────────────────────
 const getTrustedOrigins = (): string[] => {
@@ -163,8 +167,8 @@ export const auth = betterAuth({
 
   // ── Session ─────────────────────────────────────────────────────────────────
   session: {
-    expiresIn: 60 * 60 * 24 * 7,    // 7 days (was 30 — reduced for security)
-    updateAge: 60 * 60 * 24,         // refresh token if older than 1 day
+    expiresIn: VAULTR_SESSION_EXPIRES_IN_SECONDS, // 30 days
+    updateAge: VAULTR_SESSION_UPDATE_AGE_SECONDS, // refresh token if older than 1 day
     // cookieCache disabled to ensure instant cross-device session revocation
     cookieCache: {
       enabled: false,

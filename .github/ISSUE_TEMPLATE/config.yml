@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Security Vulnerability Disclosure (Private)
+    url: https://github.com/Yashraj-Jangra/vaultr/security/advisories/new
+    about: Report cryptographic, authentication, XSS, or secret-handling vulnerabilities privately (never in public issues).

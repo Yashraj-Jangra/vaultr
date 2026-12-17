@@ -8,7 +8,7 @@
  *  - Device parsing: ua-parser-js
  *  - Geo-location:  ip-api.com (free, no key, fire-and-forget)
  *  - Last-active:   DB-level 5-minute throttle (WHERE last_active_at < NOW() - 5min)
- *  - Idle expiry:   14 days — sessions idle longer are cleaned on next list call
+ *  - Idle expiry:   30 days — sessions idle longer are cleaned on next list call
  */
 
 import { UAParser } from "ua-parser-js";
@@ -17,6 +17,7 @@ import { session, sessionMeta, user } from "@/db/schema";
 import { eq, and, sql, lt, inArray, or } from "drizzle-orm";
 import type { NextRequest } from "next/server";
 import { getClientIp } from "@/lib/getClientIp";
+import { VAULTR_SESSION_EXPIRES_IN_MS } from "@vaultr/core";
 
 // ── Private IP ranges — skip geo-lookup for these ────────────────────────────
 const PRIVATE_RANGES = [
@@ -218,7 +219,7 @@ export async function getUserSessions(
   userId: string,
   currentSessionId: string
 ): Promise<SessionWithMeta[]> {
-  const IDLE_CUTOFF = new Date(Date.now() - 14 * 24 * 60 * 60 * 1000);
+  const IDLE_CUTOFF = new Date(Date.now() - VAULTR_SESSION_EXPIRES_IN_MS);
 
   const rows = await db
     .select({
@@ -240,7 +241,7 @@ export async function getUserSessions(
         eq(session.userId, userId),
         // Filter out expired sessions
         sql`${session.expiresAt} > NOW()`,
-        // Filter out sessions idle more than 14 days
+        // Filter out sessions idle more than 30 days
         sql`COALESCE(${sessionMeta.lastActiveAt}, ${session.createdAt}) > ${IDLE_CUTOFF.toISOString()}`
       )
     )

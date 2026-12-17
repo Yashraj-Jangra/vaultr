@@ -1,4 +1,46 @@
-## Current Session: GitHub Releases Update Checker & Direct Download (2026-12-13) · Branch: `dev`
+## Current Session: Repository Audit, GitHub Backlog & Open-Source Setup (2026-12-17) · Branch: `dev`
+
+### ✅ What Was Done
+- **GitHub Issue Backlog Created (`Yashraj-Jangra/vaultr`)**:
+  - Filed atomic tracking issues `#25`–`#60` from repository-wide audit across Security (`#25`–`#31`, tagged `bug` + `security`), Functional/Sync/Auth/Admin Bugs (`#32`–`#50`, `#52`–`#53`), Core Crypto/Parity/Testing/Docs (`#51`, `#54`–`#60`), plus `#61` for pre-existing ESLint cleanup (`496 errors, 1,477 warnings` observed on `npm run lint`).
+  - Saved full audit locally only in `docs/bug-audit-2026-12-17.md` (intentionally untracked/uncommitted).
+- **AI Code Review Bots & CI/CD Workflows (`dev`)**:
+  - `.coderabbit.yaml`: Configured CodeRabbit v2 with `path_instructions` per workspace (`packages/core/**`, `src/app/api/**`, `src/lib/auth/**`, `src/**`, `extension/**`, `mobile/src/**`, `mobile/android/**`) plus `eslint`, `gitleaks`, `semgrep`, `actionlint`, and `yamllint`.
+  - `.github/hiero-bot.yml` & `.github/reviewers.yml`: Configured Hydra Maintainer (`hydra-maintainer` / `AnthropicBots/hiero-bot-py`) for onboarding, quality gates (`require_linked_issue: true`, `allowed_branch_pattern` covering `dev`, typed branches, and `dependabot/`), PR health signals, PR size labels (`size: S/M/L/XL`), and milestone progression, with `ai_review` and auto-stale closure disabled by default to avoid noise.
+  - `.github/workflows/ci.yml` & `.github/workflows/codeql.yml`: Added TypeScript verification (`packages/core`, root, `mobile`), Webpack extension build, Next.js build verification, advisory ESLint check (`continue-on-error: true` until `#61`), TruffleHog secret scanning, PR dependency vulnerability review, and CodeQL JS/TS SAST.
+  - `.github/dependabot.yml`: Configured weekly updates targeting `dev` for `npm`, `gradle` (`/mobile/android`), `docker`, and `github-actions`.
+- **Open-Source Governance & Rules**:
+  - Added `LICENSE` (MIT matching `README.md`), `SECURITY.md`, `CONTRIBUTING.md`, `CODE_OF_CONDUCT.md`, `.github/PULL_REQUEST_TEMPLATE.md`, `.github/ISSUE_TEMPLATE/` (`bug_report.yml`, `feature_request.yml`, `config.yml`), and synchronized repository labels.
+  - Updated `AGENTS.md` with **GitHub Issue Tracking & Synchronization** and **Open-Source Maintenance & Governance** rules.
+
+### 🔜 What's Planned Next
+- **Action Required in GitHub UI**:
+  - Install **CodeRabbit** (`github.com/apps/coderabbitai`) and **Hydra Maintainer** (`github.com/marketplace/hydra-maintainer`) on `Yashraj-Jangra/vaultr`.
+  - Enable Dependabot alerts, Dependabot security updates, Private Vulnerability Reporting, `main` branch protection rules, and auto-delete merged branches in repository Settings.
+- **P0 Fixes (`#25`–`#33`, `#34`, `#29`)**:
+  - Address `/api/auth/mobile-callback` XSS/open redirect (`#25`), extension `innerHTML` sanitization (`#26`), Android `EncryptedSharedPreferences` + manifest hardening + `onSaveRequest` (`#27`, `#28`, `#34`), Web Schedule Deletion/Delete Account (`#32`, `#33`), and Admin DB token redaction (`#29`).
+- **Verification Snapshot**:
+  - `npx tsc --noEmit`, `npx --prefix mobile tsc --noEmit`, `npx --prefix packages/core tsc --noEmit`, and `npm run build --prefix extension` all exited `0`; `ajv`/schema check on `.coderabbit.yaml` returned zero errors; all 9 YAML files parsed cleanly.
+
+---
+
+## Prior Session: Session Lifetime & Idle Expiry Increase to 30 Days (2026-12-13) · Branch: `dev`
+
+### ✅ What Was Done
+- **Centralized Session Lifetime Constants (`packages/core/src/version.ts`)**:
+  - Defined `VAULTR_SESSION_DURATION_DAYS = 30`, `VAULTR_SESSION_EXPIRES_IN_SECONDS`, `VAULTR_SESSION_EXPIRES_IN_MS`, and `VAULTR_SESSION_UPDATE_AGE_SECONDS` as single source of truth.
+- **Backend Authentication & Idle Cutoff (`src/`)**:
+  - `src/lib/auth/auth.ts`: Increased Better Auth `session.expiresIn` from 7 days to 30 days (`VAULTR_SESSION_EXPIRES_IN_SECONDS`) with daily token refresh (`VAULTR_SESSION_UPDATE_AGE_SECONDS`).
+  - `src/app/api/auth/mobile-google/route.ts`: Increased native Google OAuth Bearer token expiration from 7 days to 30 days (`VAULTR_SESSION_EXPIRES_IN_MS`).
+  - `src/lib/sessionMeta.ts`: Extended `getUserSessions` `IDLE_CUTOFF` filter from 14 days to 30 days (`VAULTR_SESSION_EXPIRES_IN_MS`).
+- **Cross-Platform UI Copy Parity**:
+  - `src/app/settings/security/page.tsx`: Updated Sessions & Devices description to 30 days (`VAULTR_SESSION_DURATION_DAYS`).
+  - `mobile/src/screens/settings/SessionsScreen.tsx`: Updated fallback `expiresAt` (`VAULTR_SESSION_EXPIRES_IN_MS`) and info banner copy to 30 days.
+  - `extension/src/popup/SettingsScreen.tsx`: Updated Active Sessions footer copy to explicitly note 30-day idle expiry.
+
+---
+
+## Prior Session: GitHub Releases Update Checker & Direct Download (2026-12-13) · Branch: `dev`
 
 ### ✅ What Was Done
 - **Shared GitHub Releases Updater (`packages/core/`)**:

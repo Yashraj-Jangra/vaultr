@@ -1,0 +1,42 @@
+name: Bug Report
+description: Report a non-security bug across Web, Browser Extension, Mobile, Android, or Core.
+title: "[Scope] Short summary of the bug"
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        > **Security Note:** If this is an unpatched security vulnerability (XSS, auth bypass, secret leak, crypto issue), **STOP** and report it privately via [SECURITY.md](../../SECURITY.md) instead of opening a public issue.
+  - type: dropdown
+    id: subsystem
+    attributes:
+      label: Affected Subsystem(s)
+      multiple: true
+      options:
+        - Web (src/)
+        - Core (packages/core/)
+        - Browser Extension (extension/)
+        - Mobile (mobile/)
+        - Android Native (mobile/android/)
+        - Backend / Admin / Docker
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: VaultR Version
+      placeholder: "e.g. 0.2.14 / dev commit"
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: Description & Steps to Reproduce
+      placeholder: Clear steps, actual behavior vs expected behavior, and relevant file paths.
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Error Output / Screenshots (Sanitized)
+      description: Redact any tokens, emails, master passwords, or .env values before pasting.

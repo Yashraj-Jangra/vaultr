@@ -81,4 +81,36 @@ Follow these core UI design and theming principles across the Vaultr application
 6. **Branch & Pull Request (PR) Workflow**:
    - Always do active feature and bugfix work on the `dev` branch (or dedicated feature branches).
    - Never commit directly to `main` without explicit instructions.
-   - Stage, test, and commit changes on `dev`. When ready to deploy or merge into `main`: push `dev`, open a Pull Request referencing the GitHub issue, and merge to `main`.
+   - Stage, test, and commit changes on `dev`. When ready to deploy or merge into `main`: push `dev`, open a Pull Request referencing the GitHub issue(s) (`Closes #<num>` / `Refs #<num>`), and merge to `main`.
+
+---
+
+# GitHub Issue Tracking & Synchronization (`Yashraj-Jangra/vaultr`)
+
+Always keep active track of repository GitHub issues (including audit backlog `#25`–`#60` and all newly opened issues):
+
+1. **Pre-Work Issue Check**:
+   - Before fixing a bug, implementing a feature, or modifying shared behavior, inspect open GitHub issues (`gh issue list -R Yashraj-Jangra/vaultr --state open --limit 100`).
+   - *Environment note (Windows)*: If `gh` on `PATH` resolves to legacy `node-gh`, invoke `"C:\Program Files\GitHub CLI\gh.exe"` directly.
+
+2. **Post-Fix Related-Issue Action Rule**:
+   - Whenever code is fixed, refactored, or added, **check for all related GitHub issues** matching the edited files, API routes, crypto flows, or subsystems (Web, Extension, Mobile, Android, Core, Admin).
+   - Take appropriate, accurate action on every matched issue:
+     - **Keep commit messages clean**: Follow Rule 1 above (no `[#25]` ticket tags inside commit messages); link issue numbers in PR descriptions and issue comments instead.
+     - **Fixed on `dev` / feature branch (pending release to `main`)**: Post a concise comment on each affected issue noting what changed, the local commit/branch, and checks run (e.g., `npx tsc --noEmit`, build/test results), and add `Closes #<num>` to the `dev -> main` Pull Request body so GitHub auto-closes it on merge. (Only close directly on the spot when verified on `main` or explicitly requested by the user.)
+     - **Partially fixed (e.g., 1 of 3 platforms updated)**: Comment clearly on which subsystem/checklist items remain open, check off completed items in the issue if applicable, and keep the issue **open**.
+     - **Duplicate, invalid, or superseded**: Close with the appropriate label (`duplicate`, `invalid`, or `wontfix`) and link the canonical issue/commit explaining why.
+   - **New discoveries**: Whenever new bugs, security gaps, or tech debt are discovered outside the current task scope, log an atomic GitHub issue using `[Scope] Concise clear title` and existing repo labels (`bug`, `enhancement`, `documentation`).
+
+---
+
+# Open-Source Maintenance & Governance Rules
+
+1. **Release, Tag & Changelog Hygiene**:
+   - Tag verified `main` merges with matching SemVer tags (`vX.Y.Z` aligned with `packages/core/src/version.ts` and `src/app/changelog/page.tsx`) so mobile/extension update checkers resolve accurately.
+2. **Pre-PR Verification Gate**:
+   - Verify TypeScript across all workspaces (`npx tsc --noEmit`, `npx --prefix mobile tsc --noEmit`, `npx --prefix packages/core tsc --noEmit`), extension production build (`npm run build --prefix extension`), ESLint checks (`npm run lint` cleanly on touched files until pre-existing errors in `#61` are resolved), and tests before pushing or opening PRs to `main`.
+3. **Zero-Knowledge & Contributor Safety**:
+   - Never expose unpatched security exploit PoCs in public issues/commits before fixes ship; handle sensitive vulnerability disclosures privately once `SECURITY.md` / Private Vulnerability Reporting is enabled.
+   - Never stage or commit local secrets (`.env*`, `*.pem`, `test_credentials.md`, `test_users.md`) or temporary diagnostic/scratch scripts.
+   - Keep contributor docs (`README.md`, `CONTRIBUTING.md`, `SECURITY.md`, `LICENSE`) synchronized whenever architecture, env vars, or dependencies change.

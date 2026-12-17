@@ -43,6 +43,7 @@ import {
   VAULTR_BUILD_CHANNEL,
   VAULTR_CRYPTO_SPEC,
   VAULTR_GITHUB_RELEASES_URL,
+  VAULTR_SESSION_DURATION_DAYS,
   VAULTR_UPDATE_CHECK_COOLDOWN_MS,
   GithubReleaseInfo,
   checkGithubReleaseUpdate,
@@ -2380,7 +2381,7 @@ export function SettingsScreen({
                 {/* Footer Notice */}
                 {sessions.length > 0 && (
                   <div style={{ fontSize: 10.5, color: "var(--neutral-500)", lineHeight: 1.4, marginTop: 4, padding: "0 2px" }}>
-                    If you notice an unrecognized location or device, revoke it immediately and change your master password.
+                    Sessions idle for more than {VAULTR_SESSION_DURATION_DAYS} days are automatically removed. If you notice an unrecognized location or device, revoke it immediately and change your master password.
                   </div>
                 )}
               </div>

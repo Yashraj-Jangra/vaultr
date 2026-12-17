@@ -32,6 +32,7 @@ import {
 } from "lucide-react-native";
 import { isBiometricEnabled } from "../../services/biometrics";
 import { isPinSet } from "../../services/pin";
+import { VAULTR_SESSION_DURATION_DAYS, VAULTR_SESSION_EXPIRES_IN_MS } from "@vaultr/core";
 
 export interface SessionWithMeta {
   sessionId: string;
@@ -130,7 +131,7 @@ export function SessionsScreen({ navigation }: any) {
             city: null,
             createdAt: new Date().toISOString(),
             lastActiveAt: new Date().toISOString(),
-            expiresAt: new Date(Date.now() + 14 * 86400000).toISOString(),
+            expiresAt: new Date(Date.now() + VAULTR_SESSION_EXPIRES_IN_MS).toISOString(),
           },
         ]);
       }
@@ -149,7 +150,7 @@ export function SessionsScreen({ navigation }: any) {
           city: null,
           createdAt: new Date().toISOString(),
           lastActiveAt: new Date().toISOString(),
-          expiresAt: new Date(Date.now() + 14 * 86400000).toISOString(),
+          expiresAt: new Date(Date.now() + VAULTR_SESSION_EXPIRES_IN_MS).toISOString(),
         },
       ]);
     } finally {
@@ -275,7 +276,7 @@ export function SessionsScreen({ navigation }: any) {
           <View style={styles.infoBanner}>
             <ShieldAlert size={20} color={colors.accent} />
             <Text style={styles.infoBannerText}>
-              All active sessions for your account. Sessions idle for more than 14 days are automatically removed.
+              All active sessions for your account. Sessions idle for more than {VAULTR_SESSION_DURATION_DAYS} days are automatically removed.
             </Text>
           </View>
 

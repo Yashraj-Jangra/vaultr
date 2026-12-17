@@ -1,0 +1,116 @@
+name: CI Verification
+
+on:
+  push:
+    branches:
+      - main
+      - dev
+  pull_request:
+    branches:
+      - main
+      - dev
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  typecheck-and-build:
+    name: Typecheck & Workspace Builds
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: "npm"
+
+      - name: Install workspace dependencies
+        run: npm ci
+
+      - name: Typecheck @vaultr/core
+        run: npm run build --prefix packages/core
+
+      - name: Typecheck root Next.js app
+        run: npx tsc --noEmit
+
+      - name: Typecheck @vaultr/mobile
+        run: npx --prefix mobile tsc --noEmit
+
+      - name: Build @vaultr/extension
+        run: npm run build --prefix extension
+
+      - name: Build Next.js production bundle
+        run: npm run build
+        env:
+          DATABASE_URL: postgresql://postgres:postgres@localhost:5432/postgres
+          BETTER_AUTH_SECRET: ci-build-placeholder-secret-at-least-32-chars-long
+          BETTER_AUTH_URL: http://localhost:3000
+          NEXT_PUBLIC_APP_URL: http://localhost:3000
+          MINIO_ENDPOINT: http://localhost:9000
+
+  lint:
+    name: "ESLint (Advisory until #61 resolved)"
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: "npm"
+
+      - name: Install workspace dependencies
+        run: npm ci
+
+      - name: Run ESLint
+        # Remove continue-on-error once pre-existing lint errors tracked in #61 are fixed
+        continue-on-error: true
+        run: npm run lint
+
+  secret-scan:
+    name: Secret Scan (TruffleHog)
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Scan pull request commits for secrets
+        if: github.event_name == 'pull_request'
+        uses: trufflesecurity/trufflehog@main
+        with:
+          path: ./
+          base: ${{ github.event.pull_request.base.sha }}
+          head: ${{ github.event.pull_request.head.sha }}
+          extra_args: --results=verified,unknown
+
+      - name: Scan push for verified secrets
+        if: github.event_name != 'pull_request'
+        uses: trufflesecurity/trufflehog@main
+        with:
+          path: ./
+          extra_args: --only-verified
+
+  dependency-review:
+    name: Dependency Vulnerability Review
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check PR dependency changes
+        # Advisory until Settings -> Code security -> Dependency graph is enabled (otherwise returns 403 Forbidden)
+        continue-on-error: true
+        uses: actions/dependency-review-action@v5
+        with:
+          fail-on-severity: high
