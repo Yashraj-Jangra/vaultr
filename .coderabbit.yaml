@@ -1,0 +1,97 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+
+language: "en-US"
+early_access: false
+
+reviews:
+  profile: "assertive"
+  request_changes_workflow: false
+  high_level_summary: true
+  poem: false
+  collapse_walkthrough: false
+  sequence_diagrams: true
+  changed_files_summary: true
+  review_status: true
+  commit_status: true
+
+  auto_review:
+    enabled: true
+    drafts: false
+    auto_incremental_review: true
+    base_branches:
+      - "main"
+      - "dev"
+
+  path_filters:
+    - "!package-lock.json"
+    - "!public/illustrations/**"
+    - "!public/brand/**"
+    - "!public/showcase/**"
+    - "!docs/bug-audit-*.md"
+    - "!extension/dist/**"
+    - "!mobile/.expo/**"
+    - "!mobile/android/app/build/**"
+    - "!mobile/android/.gradle/**"
+    - "!**/*.png"
+    - "!**/*.jpg"
+    - "!**/*.svg"
+
+  path_instructions:
+    - path: "packages/core/**"
+      instructions: |
+        VaultR Shared Zero-Knowledge Core (@vaultr/core):
+        - Reject any change that exposes plaintext master passwords or unencrypted secrets to servers or logs.
+        - Verify AES-256-GCM IV uniqueness (96-bit random IV per encryption), PBKDF2 salt/iteration backward compatibility, and non-extractable key usage.
+        - Verify wire format compatibility across Web (src/), Extension (extension/), and Mobile (mobile/).
+        - Require unit tests for cryptography, domain matching, TOTP generation, or parser updates.
+    - path: "src/app/api/**"
+      instructions: |
+        VaultR Next.js API Routes:
+        - Every non-public endpoint must verify authentication via verifyUserToken or verifyAdminToken.
+        - Validate all inputs with Zod; never interpolate raw inputs into SQL, HTML emails, or HTTP redirect templates.
+        - Enforce zero-knowledge invariant: servers must never store, log, or receive plaintext vault payloads or master passwords.
+        - Ensure Next.js 16 dynamic route `params` are awaited (`Promise<{ ... }>`).
+    - path: "src/lib/auth/**"
+      instructions: |
+        Authentication & Session Management:
+        - Check Better Auth session/token handling, 2FA challenge propagation, disabled-user revocation, and SSRF/open-redirect protections.
+    - path: "src/**"
+      instructions: |
+        VaultR Web Application:
+        - Avoid dangerouslySetInnerHTML or unescaped HTML interpolation with user/vault fields.
+        - Check React hooks dependencies, stale state closures in async handlers, and cleanup of timers/SSE connections.
+        - UI modals must follow AGENTS.md minimal card-free dark design rules.
+    - path: "extension/**"
+      instructions: |
+        VaultR Browser Extension (MV3):
+        - Flag any innerHTML/outerHTML/insertAdjacentHTML usage with webpage or vault inputs (must use textContent/DOM APIs inside Shadow DOM).
+        - Verify WebAuthn passkey bridge properly falls back to browser authenticators when VaultR has no matching passkey.
+        - Check Chrome Extension MV3 service-worker lifecycle safety and ensure plaintext secrets are not persisted insecurely in storage.local.
+    - path: "mobile/src/**"
+      instructions: |
+        VaultR Mobile App (React Native / Expo):
+        - Verify wire-format parity with Web & Extension (encryptedBlob, attachment formats, domain matching).
+        - Verify zero-knowledge offline caching, immediate lock (`0` minute timeout) handling, and safe error handling on 401/offline state.
+    - path: "mobile/android/**"
+      instructions: |
+        Android Native Autofill, Credential Provider & Accessibility:
+        - Reject plaintext SharedPreferences storage for sensitive credentials or passkeys (must use EncryptedSharedPreferences + Android Keystore).
+        - Check exported component security (android:exported, allowBackup="false", FLAG_SECURE), Intent/PendingIntent mutability flags, and Clipboard EXTRA_IS_SENSITIVE.
+
+  tools:
+    eslint:
+      enabled: true
+      config_file: "eslint.config.mjs"
+    gitleaks:
+      enabled: true
+    semgrep:
+      enabled: true
+    actionlint:
+      enabled: true
+    yamllint:
+      enabled: true
+    markdownlint:
+      enabled: false
+
+chat:
+  auto_reply: true

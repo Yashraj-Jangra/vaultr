@@ -1,0 +1,143 @@
+# .github/hiero-bot.yml — Hydra Maintainer (AnthropicBots/hiero-bot-py) Configuration
+# Marketplace: https://github.com/marketplace/hydra-maintainer
+# Ensure matching GitHub labels exist before enabling size/health/quality workflows.
+
+repo: "Yashraj-Jangra/vaultr"
+
+branding:
+  name: "Hydra"
+
+labels:
+  health_healthy: "health: 💚 healthy"
+  health_needs_work: "health: 🔧 needs work"
+  quality_passed: "quality: ✅ passed"
+  quality_failed: "quality: ❌ needs work"
+  size_s: "size: S"
+  size_m: "size: M"
+  size_l: "size: L"
+  size_xl: "size: XL"
+  conflict: "conflict"
+  stale: "stale"
+  difficulty_beginner: "beginner"
+  difficulty_intermediate: "intermediate"
+  difficulty_advanced: "advanced"
+  mentor_team: "mentors"
+
+workflows:
+  onboarding:
+    enabled: true
+    check_human_contributors: true
+    welcome_first_time_only: true
+    require_signed_cla: false
+    max_concurrent_assignments: 3
+    auto_assign_mentor: false
+    welcome_message: |
+      Welcome to **VaultR**! 🔐 Thanks for contributing.
+
+      Please review [CONTRIBUTING.md](CONTRIBUTING.md) and [AGENTS.md](AGENTS.md) before opening a pull request, and never report unpatched security vulnerabilities in public issues (see [SECURITY.md](SECURITY.md)).
+    onboarding_checklist:
+      - "Read CONTRIBUTING.md and AGENTS.md (zero-knowledge parity & commit rules)"
+      - "Target `dev` for feature/fix PRs (only release/sync PRs target `main`)"
+      - "Run TypeScript checks across affected workspaces (`root`, `packages/core`, `mobile`) and `extension` build"
+
+  pull_request:
+    enabled: true
+    reviewer_recommendation: true
+    auto_label: true
+    conflict_label:
+      enabled: true
+
+    quality_gates:
+      require_dco: false
+      require_linked_issue: true
+      # Flip to true once automated test suite (#59) is established in packages/core
+      require_tests: false
+      require_gpg_signature: false
+      require_changelog_entry: false
+      # Supports `dev -> main` release PRs, feature/fix branches, and Dependabot PRs
+      allowed_branch_pattern: "^(dev|revert-.+|(feat|fix|hotfix|chore|sec|docs|refactor|ci|release|dependabot)/.+)$"
+
+    # Keep AI review disabled when CodeRabbit (.coderabbit.yaml) is the primary PR reviewer
+    # to avoid duplicate review threads. Flip `enabled: true` if using Hydra standalone
+    # or as a second-opinion security reviewer.
+    ai_review:
+      enabled: false
+      provider: "auto"
+      model: "claude-sonnet-4-20250514"
+      max_comments: 5
+      focus_areas:
+        - security
+        - logic
+      max_retries: 2
+      timeout_seconds: 60
+
+  reviewer_assignment:
+    enabled: true
+    availability_file: ".github/reviewers.yml"
+    reviewers_count: 1
+    strategy: "round-robin"
+    exclude_pr_author: true
+    fallback_to_all_if_none_available: true
+    notify_comment: "off"
+
+  pr_health:
+    enabled: true
+    comment_below: 60
+    healthy_at_or_above: 75
+    signals:
+      dco:
+        enabled: false
+      tests:
+        weight: 0.30
+        skip_when_only:
+          - "docs/**"
+          - "**/*.md"
+          - ".github/**"
+          - ".coderabbit.yaml"
+      ci_passing:
+        weight: 0.35
+      linked_issue:
+        weight: 0.35
+
+  pr_size:
+    enabled: true
+    measure: "total"
+    buckets:
+      s: 49
+      m: 199
+      l: 499
+    ignore_paths:
+      - "package-lock.json"
+      - "docs/**"
+      - "public/**"
+      - "**/*.md"
+      - "**/*.png"
+      - "**/*.svg"
+
+  progression:
+    enabled: true
+    recommend_issues_after_merge: true
+    recommendation_count: 3
+    celebrate_milestones: true
+    milestone_thresholds:
+      - 1
+      - 5
+      - 10
+      - 25
+      - 50
+
+  # Opt-in stale cleanup — kept disabled by default so the open audit backlog
+  # (#25–#60) is not prematurely closed while fixes roll out on `dev`.
+  issue_management:
+    enabled: false
+    stale_issue_days: 90
+    close_stale_after_days: 14
+    stale_label: "stale"
+    exempt_labels:
+      - "pinned"
+      - "security"
+      - "in-progress"
+      - "bug"
+      - "enhancement"
+    auto_unassign_inactive_days: 21
+    count_bot_comments_as_activity: false
