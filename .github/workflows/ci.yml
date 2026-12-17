@@ -109,8 +109,6 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Check PR dependency changes
-        # Advisory until Settings -> Code security -> Dependency graph is enabled (otherwise returns 403 Forbidden)
-        continue-on-error: true
         uses: actions/dependency-review-action@v5
         with:
           fail-on-severity: high
