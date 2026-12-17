@@ -109,7 +109,7 @@ Always keep active track of repository GitHub issues (including audit backlog `#
 1. **Release, Tag & Changelog Hygiene**:
    - Tag verified `main` merges with matching SemVer tags (`vX.Y.Z` aligned with `packages/core/src/version.ts` and `src/app/changelog/page.tsx`) so mobile/extension update checkers resolve accurately.
 2. **Pre-PR Verification Gate**:
-   - Verify TypeScript across all workspaces (`npx tsc --noEmit`, `npx --prefix mobile tsc --noEmit`, `npx --prefix packages/core tsc --noEmit`), extension production build (`npm run build --prefix extension`), lint (`npm run lint`), and tests before pushing or opening PRs to `main`.
+   - Verify TypeScript across all workspaces (`npx tsc --noEmit`, `npx --prefix mobile tsc --noEmit`, `npx --prefix packages/core tsc --noEmit`), extension production build (`npm run build --prefix extension`), ESLint checks (`npm run lint` cleanly on touched files until pre-existing errors in `#61` are resolved), and tests before pushing or opening PRs to `main`.
 3. **Zero-Knowledge & Contributor Safety**:
    - Never expose unpatched security exploit PoCs in public issues/commits before fixes ship; handle sensitive vulnerability disclosures privately once `SECURITY.md` / Private Vulnerability Reporting is enabled.
    - Never stage or commit local secrets (`.env*`, `*.pem`, `test_credentials.md`, `test_users.md`) or temporary diagnostic/scratch scripts.

@@ -1,0 +1,33 @@
+name: Feature Request / Improvement
+description: Propose a new feature, cross-platform parity improvement, or architectural upgrade.
+title: "[Scope] Concise feature title"
+labels: ["enhancement"]
+body:
+  - type: dropdown
+    id: subsystem
+    attributes:
+      label: Target Subsystem(s)
+      multiple: true
+      options:
+        - Web (src/)
+        - Core (packages/core/)
+        - Browser Extension (extension/)
+        - Mobile (mobile/)
+        - Android Native (mobile/android/)
+        - Cross-Platform
+    validations:
+      required: true
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem / Motivation
+      description: What problem does this solve?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution & Cross-Platform Impact
+      description: How does this affect Web, Extension, Mobile, and zero-knowledge wire formats?
+    validations:
+      required: true
