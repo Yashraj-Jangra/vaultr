@@ -1,7 +1,7 @@
 # Production-ready runner stage
 # node_modules are NOT copied — npm ci runs natively inside the container
 # on whatever arch this image is being built for.
-FROM node:20-alpine
+FROM node:25-alpine
 WORKDIR /app
 ENV NODE_ENV=production
 
