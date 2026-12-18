@@ -83,3 +83,30 @@ export function clearVaultSession(uid: string): void {
   if (typeof window === "undefined") return;
   sessionStorage.removeItem(sessionKey(uid));
 }
+
+// Async vault work retains its original signal so it cannot restore
+// credentials after the authenticated identity changes or signs out.
+let activeVaultAuth: { uid: string; controller: AbortController } | null = null;
+
+export function getVaultAuthSignal(uid: string): AbortSignal | undefined {
+  return activeVaultAuth?.uid === uid ? activeVaultAuth.controller.signal : undefined;
+}
+
+export function endVaultAuthSession(uid: string): () => void {
+  const scope = activeVaultAuth?.uid === uid ? activeVaultAuth : null;
+  scope?.controller.abort();
+  try { clearVaultSession(uid); } catch { /* Browser storage may be unavailable. */ }
+
+  // A failed sign-out allows a fresh unlock without reviving old work.
+  return () => {
+    if (scope && activeVaultAuth === scope) {
+      activeVaultAuth = { uid, controller: new AbortController() };
+    }
+  };
+}
+
+export function observeVaultAuthUser(uid: string | null): void {
+  if ((activeVaultAuth?.uid ?? null) === uid) return;
+  if (activeVaultAuth) endVaultAuthSession(activeVaultAuth.uid);
+  activeVaultAuth = uid ? { uid, controller: new AbortController() } : null;
+}
