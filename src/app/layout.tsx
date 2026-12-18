@@ -15,6 +15,7 @@ const geistMono = Geist_Mono({
 
 import { SiteConfigProvider } from "@/context/SiteConfigContext";
 import { ThemeProvider } from "@/context/ThemeContext";
+import { VaultAuthObserver } from "@/hooks/useAuth";
 
 export const metadata: Metadata = {
   title: {
@@ -64,6 +65,7 @@ export default function RootLayout({
     >
       <body className="min-h-full" suppressHydrationWarning>
         <div id="app-root" className="h-full min-h-full">
+          <VaultAuthObserver />
           <SiteConfigProvider>
             <ThemeProvider>
               {children}

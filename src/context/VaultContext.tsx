@@ -5,6 +5,7 @@ import React, {
   useContext,
   useState,
   useEffect,
+  useLayoutEffect,
   useCallback,
   useRef,
 } from "react";
@@ -15,6 +16,7 @@ import {
   loadVaultSession,
   clearVaultSession,
   refreshVaultSession,
+  getVaultAuthSignal,
 } from "@/hooks/useVaultSession";
 
 // ─── Types ────────────────────────────────────────────────────────────────────
@@ -135,7 +137,8 @@ export function VaultProvider({ children }: { children: React.ReactNode }) {
   const { encrypt, decrypt } = useCrypto();
 
   const [items,          setItems]          = useState<VaultItem[]>([]);
-  const [cryptoKey,      setCryptoKey]      = useState<CryptoKey | null>(null);
+  const [vaultKey, setVaultKey] = useState<{ key: CryptoKey; uid: string; signal: AbortSignal } | null>(null);
+  const cryptoKey = vaultKey && vaultKey.uid === user?.id && !vaultKey.signal.aborted ? vaultKey.key : null;
   const [isLoading,      setIsLoading]      = useState(true);
   const [isRestoring,    setIsRestoring]    = useState(true);
   const [unlockError,    setUnlockError]    = useState("");
@@ -143,7 +146,6 @@ export function VaultProvider({ children }: { children: React.ReactNode }) {
   const [isNewEntryOpen, setIsNewEntryOpen] = useState(false);
   const [autoLockMinutes, setAutoLockMinutesState] = useState(DEFAULT_AUTO_LOCK_MINUTES);
 
-  const sessionRestored = useRef(false);
   const sseRef = useRef<EventSource | null>(null);
 
   // ── Load auto-lock preference from localStorage (per-user)
@@ -254,29 +256,27 @@ export function VaultProvider({ children }: { children: React.ReactNode }) {
 
   // ── Session restore
   useEffect(() => {
-    if (!user?.id) {
-      setIsRestoring(false);
-      return;
-    }
-    if (sessionRestored.current) return;
-    sessionRestored.current = true;
-
-    const session = loadVaultSession(user.id, autoLockMinutes);
-    if (!session) {
+    const uid = user?.id;
+    const signal = uid ? getVaultAuthSignal(uid) : undefined;
+    const session = uid && signal && !signal.aborted ? loadVaultSession(uid, autoLockMinutes) : null;
+    if (!uid || !signal || !session) {
       setIsRestoring(false);
       return;
     }
 
+    let cancelled = false;
+    setIsRestoring(true);
     (async () => {
       try {
-        const key = await deriveKey(session.masterPassword, user.id);
-        setCryptoKey(key);
+        const key = await deriveKey(session.masterPassword, uid);
+        if (!cancelled && !signal.aborted) setVaultKey({ key, uid, signal });
       } catch {
-        clearVaultSession(user.id!);
+        if (!cancelled && !signal.aborted) clearVaultSession(uid);
       } finally {
-        setIsRestoring(false);
+        if (!cancelled) setIsRestoring(false);
       }
     })();
+    return () => { cancelled = true; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [user?.id]);
 
@@ -296,7 +296,7 @@ export function VaultProvider({ children }: { children: React.ReactNode }) {
     refreshVaultSession(user.id);
     const lockMs = autoLockMinutes * 60 * 1000;
     lockTimerRef.current = setTimeout(() => {
-      setCryptoKey(null);
+      setVaultKey(null);
       if (user?.id) clearVaultSession(user.id);
       setIsNewEntryOpen(false);
     }, lockMs);
@@ -320,24 +320,37 @@ export function VaultProvider({ children }: { children: React.ReactNode }) {
     };
   }, [cryptoKey, autoLockMinutes, resetIdleTimer, clearTimers]);
 
-  // ── Clear session when user signs out
-  useEffect(() => {
-    if (!user?.id) {
-      setCryptoKey(null);
-      sessionRestored.current = false;
+  // Drop the key and its timers immediately when auth invalidates this scope.
+  useLayoutEffect(() => {
+    if (!vaultKey) return;
+    const { signal } = vaultKey;
+    const clearKey = () => {
+      setVaultKey(null);
+      clearTimers();
+      setIsNewEntryOpen(false);
+    };
+    if (signal.aborted) {
+      clearKey();
+      return;
     }
-  }, [user?.id]);
+    signal.addEventListener("abort", clearKey, { once: true });
+    return () => signal.removeEventListener("abort", clearKey);
+  }, [vaultKey, clearTimers]);
 
   const unlock = useCallback(async (masterPassword: string): Promise<void> => {
     if (!user?.id) return;
+    const signal = getVaultAuthSignal(user.id);
+    if (!signal || signal.aborted) return;
     setUnlockError("");
     const key = await deriveKey(masterPassword, user.id);
+    if (signal.aborted) return;
 
     // Test key validity against available vault items
     let testItems = items;
     if (testItems.length === 0) {
       try {
         const data = await apiFetch("/api/vault/items");
+        if (signal.aborted) return;
         if (data?.items && Array.isArray(data.items)) {
           testItems = data.items.map(rowToItem);
           setItems(testItems);
@@ -350,18 +363,20 @@ export function VaultProvider({ children }: { children: React.ReactNode }) {
       try {
         await decrypt(key, testItem.encryptedBlob);
       } catch (err) {
+        if (signal.aborted) return;
         const msg = "Incorrect master password.";
         setUnlockError(msg);
         throw new Error(msg);
       }
     }
 
-    setCryptoKey(key);
+    if (signal.aborted) return;
+    setVaultKey({ key, uid: user.id, signal });
     saveVaultSession(user.id, masterPassword);
   }, [user, items, decrypt]);
 
   const lock = useCallback(() => {
-    setCryptoKey(null);
+    setVaultKey(null);
     if (user?.id) clearVaultSession(user.id);
     clearTimers();
     setIsNewEntryOpen(false);

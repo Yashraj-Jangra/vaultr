@@ -30,7 +30,7 @@ import {
   Hash,
 } from "lucide-react";
 import { useSession } from "@/lib/auth/auth-client";
-import { saveVaultSession } from "@/hooks/useVaultSession";
+import { getVaultAuthSignal, saveVaultSession } from "@/hooks/useVaultSession";
 import { VAULTR_SESSION_DURATION_DAYS } from "@vaultr/core";
 
 // ── Shared sub-components ────────────────────────────────────────────────────
@@ -458,6 +458,8 @@ export default function SecuritySettingsPage() {
 
   const handleChangePw = async () => {
     if (!user?.uid) return;
+    const signal = getVaultAuthSignal(user.uid);
+    if (!signal || signal.aborted) return;
     setPwMsg({ text: "", ok: true });
 
     if (!oldPw || !newPw || !confirmPw) return setPwMsg({ text: "Please fill in all password fields.", ok: false });
@@ -495,6 +497,7 @@ export default function SecuritySettingsPage() {
         setPwProgress(Math.round((done / total) * 100));
       });
 
+      if (signal.aborted) return;
       if (reEncrypted.length > 0) {
         const reencRes = await fetch("/api/vault/items/reencrypt", {
           method: "POST", headers: { "Content-Type": "application/json" },
@@ -503,6 +506,7 @@ export default function SecuritySettingsPage() {
         if (!reencRes.ok) throw new Error((await reencRes.json()).error || "Batch re-encryption failed.");
       }
 
+      if (signal.aborted) return;
       saveVaultSession(user.uid, newPw);
       await unlock(newPw);
 
