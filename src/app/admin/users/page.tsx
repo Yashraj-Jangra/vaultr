@@ -2,6 +2,7 @@
 
 import { useState, useEffect } from "react";
 import { useAuth } from "@/hooks/useAuth";
+import { endVaultAuthSession } from "@/hooks/useVaultSession";
 import {
   UsersIcon,
   ShieldAlert,
@@ -138,6 +139,7 @@ export default function UsersAdminPage() {
     try {
       const res = await authClient.admin.impersonateUser({ userId: uid });
       if (res.error) throw res.error;
+      if (user?.id && user.id !== uid) endVaultAuthSession(user.id);
       window.location.href = "/vault";
     } catch (err: any) {
       alert("Impersonation failed: " + (err.message || "Unknown error"));

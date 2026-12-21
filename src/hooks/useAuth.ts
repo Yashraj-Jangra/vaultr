@@ -13,8 +13,9 @@
  *     error, login, register, googleLogin, resetPassword, logout }
  */
 
-import React, { useState, useEffect, useCallback } from "react";
+import React, { useState, useEffect, useLayoutEffect, useCallback } from "react";
 import { authClient } from "@/lib/auth/auth-client";
+import { endVaultAuthSession, observeVaultAuthUser } from "@/hooks/useVaultSession";
 
 // ─── Friendly error messages ──────────────────────────────────────────────────
 
@@ -89,6 +90,16 @@ export interface AppUser {
 }
 
 // ─── Hook ─────────────────────────────────────────────────────────────────────
+
+// Watch auth even on routes where the vault provider is unmounted.
+export function VaultAuthObserver() {
+  const { data: session, isPending } = authClient.useSession();
+  const uid = session?.user?.id ?? null;
+  useLayoutEffect(() => {
+    if (!isPending) observeVaultAuthUser(uid);
+  }, [uid, isPending]);
+  return null;
+}
 
 export const useAuth = () => {
   const { data: session, isPending: isSessionPending } = authClient.useSession();
@@ -218,14 +229,21 @@ export const useAuth = () => {
   }, []);
 
   const logout = useCallback(async () => {
-    await authClient.signOut();
-  }, []);
+    const resume = user?.id ? endVaultAuthSession(user.id) : undefined;
+    try {
+      const result = await authClient.signOut();
+      if (result.error) resume?.();
+    } catch (err) {
+      resume?.();
+      throw err;
+    }
+  }, [user?.id]);
 
   const stopImpersonating = useCallback(async () => {
-    await authClient.admin.stopImpersonating();
-    // Better auth auto-refreshes session, but just in case, we could window.location.reload()
+    const result = await authClient.admin.stopImpersonating();
+    if (!result.error && user?.id) endVaultAuthSession(user.id);
     window.location.href = "/admin/users";
-  }, []);
+  }, [user?.id]);
 
   return {
     user,
