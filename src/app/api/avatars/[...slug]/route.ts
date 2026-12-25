@@ -17,13 +17,28 @@ import { NextRequest, NextResponse } from "next/server";
 import { GetObjectCommand } from "@aws-sdk/client-s3";
 import { s3, AVATAR_BUCKET } from "@/lib/storage";
 
+const SAFE_SEGMENT_RE = /^[A-Za-z0-9._-]+$/;
+const SAFE_IMAGE_MIME_RE = /^image\/(?:png|jpeg|jpg|webp|gif)$/i;
+
+function isValidAvatarSlug(slug: string[] | undefined): slug is string[] {
+  if (!slug || slug.length === 0 || slug.length > 2) return false;
+  return slug.every(
+    (seg) =>
+      typeof seg === "string" &&
+      seg.length > 0 &&
+      seg !== "." &&
+      seg !== ".." &&
+      SAFE_SEGMENT_RE.test(seg)
+  );
+}
+
 export async function GET(
-  _req: NextRequest,
+  req: NextRequest,
   { params }: { params: Promise<{ slug: string[] }> }
 ) {
   try {
     const { slug } = await params;
-    if (!slug || slug.length === 0) {
+    if (!isValidAvatarSlug(slug)) {
       return new NextResponse("Not found", { status: 404 });
     }
 
@@ -37,18 +52,32 @@ export async function GET(
       return new NextResponse("Not found", { status: 404 });
     }
 
-    // Stream the S3 body directly to the response
-    const bytes = Buffer.from(await obj.Body.transformToByteArray());
+    const etag = obj.ETag || undefined;
+    if (etag && req.headers.get("if-none-match") === etag) {
+      return new NextResponse(null, {
+        status: 304,
+        headers: {
+          ETag: etag,
+          "Cache-Control": "public, max-age=300, must-revalidate",
+        },
+      });
+    }
 
-    return new NextResponse(bytes, {
-      status: 200,
-      headers: {
-        "Content-Type": obj.ContentType ?? "image/webp",
-        "Content-Length": String(bytes.byteLength),
-        // Cache aggressively — avatar key is stable, overwrites replace content in-place
-        "Cache-Control": "public, max-age=31536000, immutable",
-      },
-    });
+    const bytes = Buffer.from(await obj.Body.transformToByteArray());
+    const rawContentType = (obj.ContentType || "").split(";")[0].trim();
+    const safeContentType = SAFE_IMAGE_MIME_RE.test(rawContentType)
+      ? rawContentType
+      : "image/webp";
+
+    const headers: Record<string, string> = {
+      "Content-Type": safeContentType,
+      "Content-Length": String(bytes.byteLength),
+      "Cache-Control": "public, max-age=300, must-revalidate",
+      "X-Content-Type-Options": "nosniff",
+    };
+    if (etag) headers["ETag"] = etag;
+
+    return new NextResponse(bytes, { status: 200, headers });
   } catch (err: any) {
     if (
       err.name === "NoSuchKey" ||

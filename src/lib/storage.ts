@@ -291,6 +291,35 @@ export async function deleteAllUserAttachments(userId: string): Promise<void> {
   await Promise.all(keys.map((k) => deleteAttachment(k)));
 }
 
+async function emptyBucket(bucket: string): Promise<void> {
+  let continuationToken: string | undefined;
+  do {
+    const listed = await s3.send(
+      new ListObjectsV2Command({
+        Bucket: bucket,
+        ContinuationToken: continuationToken,
+      })
+    );
+    const keys = (listed.Contents ?? []).map((obj) => obj.Key).filter(Boolean) as string[];
+    if (keys.length > 0) {
+      await Promise.all(
+        keys.map((k) => s3.send(new DeleteObjectCommand({ Bucket: bucket, Key: k })))
+      );
+    }
+    continuationToken = listed.IsTruncated ? listed.NextContinuationToken : undefined;
+  } while (continuationToken);
+}
+
+/**
+ * Deletes every object in the attachments and avatars buckets during a system truncate.
+ */
+export async function purgeAllBuckets(): Promise<void> {
+  await Promise.all([
+    emptyBucket(ATTACHMENTS_BUCKET).catch(() => {}),
+    emptyBucket(AVATAR_BUCKET).catch(() => {}),
+  ]);
+}
+
 /**
  * Generate a short-lived pre-signed URL so the browser can download
  * an encrypted attachment directly from MinIO (bypassing Next.js).

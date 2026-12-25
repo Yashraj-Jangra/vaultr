@@ -565,18 +565,22 @@ export function VaultProvider({ children }: { children: React.ReactNode }) {
 
   const renameFolder = useCallback(async (from: string, to: string) => {
     if (!user?.id) return;
+    const normFrom = from.split("/").map((s) => s.trim()).filter(Boolean).join("/");
+    const normTo = to.split("/").map((s) => s.trim()).filter(Boolean).join("/");
+    if (!normFrom || !normTo || normFrom === normTo) return;
+
     await apiFetch("/api/vault/folders", {
       method: "PATCH",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ from, to }),
+      body: JSON.stringify({ from: normFrom, to: normTo }),
     });
 
     // Update customFolders for exact match and prefix matches
     setCustomFolders(prev => {
-      const fromPrefix = `${from}/`;
+      const fromPrefix = `${normFrom}/`;
       const next = prev.map(f => {
-        if (f === from) return to;
-        if (f.startsWith(fromPrefix)) return `${to}/${f.slice(fromPrefix.length)}`;
+        if (f === normFrom) return normTo;
+        if (f.startsWith(fromPrefix)) return `${normTo}/${f.slice(fromPrefix.length)}`;
         return f;
       });
       const unique = Array.from(new Set(next)).sort();

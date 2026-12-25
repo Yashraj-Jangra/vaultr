@@ -869,27 +869,31 @@ export const useVaultStore = create<VaultState>((set, get) => ({
     if (!isOnline) {
       throw new Error("Internet connection is required to rename folders.");
     }
-    const api = getApiClient();
-    await api.renameFolder(from, to);
+    const normFrom = from.split("/").map((s) => s.trim()).filter(Boolean).join("/");
+    const normTo = to.split("/").map((s) => s.trim()).filter(Boolean).join("/");
+    if (!normFrom || !normTo || normFrom === normTo) return;
 
-    const fromPrefix = `${from}/`;
-    const fromLen = from.length;
+    const api = getApiClient();
+    await api.renameFolder(normFrom, normTo);
+
+    const fromPrefix = `${normFrom}/`;
+    const fromLen = normFrom.length;
 
     const updatedItems = items.map((item) => {
       if (!item.folder) return item;
-      if (item.folder === from) {
-        return { ...item, folder: to, updatedAt: new Date().toISOString() };
+      if (item.folder === normFrom) {
+        return { ...item, folder: normTo, updatedAt: new Date().toISOString() };
       }
       if (item.folder.startsWith(fromPrefix)) {
         const sub = item.folder.slice(fromLen);
-        return { ...item, folder: `${to}${sub}`, updatedAt: new Date().toISOString() };
+        return { ...item, folder: `${normTo}${sub}`, updatedAt: new Date().toISOString() };
       }
       return item;
     });
 
     const updatedCustom = customFolders.map((f) => {
-      if (f === from) return to;
-      if (f.startsWith(fromPrefix)) return `${to}${f.slice(fromLen)}`;
+      if (f === normFrom) return normTo;
+      if (f.startsWith(fromPrefix)) return `${normTo}${f.slice(fromLen)}`;
       return f;
     });
 

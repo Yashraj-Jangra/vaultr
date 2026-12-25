@@ -17,7 +17,7 @@ import { NextRequest } from "next/server";
 import { verifyUserToken } from "@/lib/auth/verifyUser";
 import { db } from "@/db";
 import { vaultItems } from "@/db/schema";
-import { eq, max } from "drizzle-orm";
+import { eq, max, count } from "drizzle-orm";
 
 const POLL_INTERVAL_MS = 3_000;
 const PING_INTERVAL_MS = 25_000;
@@ -32,7 +32,24 @@ export async function GET(req: NextRequest) {
   }
 
   const encoder = new TextEncoder();
-  let lastUpdatedAt = new Date();
+
+  async function fetchVaultSignature(): Promise<string> {
+    const [result] = await db
+      .select({
+        latestUpdate: max(vaultItems.updatedAt),
+        latestCreate: max(vaultItems.createdAt),
+        totalCount: count(),
+      })
+      .from(vaultItems)
+      .where(eq(vaultItems.userId, user.id));
+
+    const upd = result?.latestUpdate ? new Date(result.latestUpdate).getTime() : 0;
+    const crt = result?.latestCreate ? new Date(result.latestCreate).getTime() : 0;
+    const cnt = Number(result?.totalCount ?? 0);
+    return `${upd}:${crt}:${cnt}`;
+  }
+
+  let lastSignature = await fetchVaultSignature().catch(() => "0:0:0");
 
   const stream = new ReadableStream({
     async start(controller) {
@@ -45,17 +62,12 @@ export async function GET(req: NextRequest) {
       // Send initial ping to confirm connection
       send({ type: "connected" });
 
-      // Poll for changes every 3 seconds
+      // Poll for inserts, updates, imports, and hard deletions every 3 seconds
       const interval = setInterval(async () => {
         try {
-          const [result] = await db
-            .select({ latestUpdate: max(vaultItems.updatedAt) })
-            .from(vaultItems)
-            .where(eq(vaultItems.userId, user.id));
-
-          const latestUpdate = result?.latestUpdate;
-          if (latestUpdate && new Date(latestUpdate) > lastUpdatedAt) {
-            lastUpdatedAt = new Date(latestUpdate);
+          const sig = await fetchVaultSignature();
+          if (sig !== lastSignature) {
+            lastSignature = sig;
             send({ type: "vault_changed" });
           }
         } catch { /* db error — silently skip this tick */ }
