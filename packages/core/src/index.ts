@@ -8,4 +8,5 @@ export * from "./importer";
 export * from "./version";
 export * from "./updates";
 export * from "./webauthn";
+export * from "./string-utils";
 
