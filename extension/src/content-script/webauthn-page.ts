@@ -13,6 +13,11 @@
 
   const originalCreate = navigator.credentials ? navigator.credentials.create.bind(navigator.credentials) : null;
   const originalGet = navigator.credentials ? navigator.credentials.get.bind(navigator.credentials) : null;
+  const originalIsConditionalMediationAvailable =
+    typeof window.PublicKeyCredential !== "undefined" &&
+    typeof (window.PublicKeyCredential as any).isConditionalMediationAvailable === "function"
+      ? (window.PublicKeyCredential as any).isConditionalMediationAvailable.bind(window.PublicKeyCredential)
+      : null;
 
   // ─── Platform Authenticator Capabilities Overrides ───────────────────────────
   if (typeof window.PublicKeyCredential !== "undefined") {
@@ -22,22 +27,18 @@
       return true;
     };
 
-    // Inform relying parties that conditional mediation UI (autofill) is not active.
-    // This prevents relying parties like Google Accounts from triggering background conditional requests on page load.
-    (window.PublicKeyCredential as any).isConditionalMediationAvailable = async function () {
-      return false;
-    };
-
-    if (typeof (window.PublicKeyCredential as any).getClientCapabilities === "function") {
-      (window.PublicKeyCredential as any).getClientCapabilities = async function () {
-        return {
-          conditionalCreate: false,
-          conditionalGet: false,
-          hybridTransport: true,
-          passkeyPlatformAuthenticator: true,
-          userVerifyingPlatformAuthenticator: true,
-          userVerificationMethod: true,
-        };
+    // Preserve browser conditional mediation availability so native autofill UI continues working.
+    if (originalIsConditionalMediationAvailable) {
+      (window.PublicKeyCredential as any).isConditionalMediationAvailable = async function () {
+        try {
+          return await originalIsConditionalMediationAvailable();
+        } catch {
+          return Boolean(originalGet);
+        }
+      };
+    } else {
+      (window.PublicKeyCredential as any).isConditionalMediationAvailable = async function () {
+        return Boolean(originalGet);
       };
     }
   }
@@ -57,7 +58,11 @@
       for (let i = 0; i < bytes.byteLength; i++) {
         binary += String.fromCharCode(bytes[i]);
       }
-      return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+      let b64 = btoa(binary).replace(/\+/g, "-").replace(/\//g, "_");
+      while (b64.endsWith("=")) {
+        b64 = b64.slice(0, -1);
+      }
+      return b64;
     } catch {
       return "";
     }
@@ -288,17 +293,17 @@
         throw new DOMException(res.error || "Failed to create passkey in VaultR", "NotAllowedError");
       }
 
-      // User explicitly clicked "Use Browser" — only legitimate handoff to browser
-      if (res?.useBrowser) {
+      // Explicitly hand off when user chose Browser/Security Key, VaultR disabled/locked, or no UI handled
+      if (res?.useBrowser || res?.fallbackToBrowser || res?.timeout) {
         return originalCreate(options);
       }
 
-      // Vault is locked — do NOT open browser prompt, surface error
-      if (res?.error === "locked") {
-        throw new DOMException("Vault is locked. Unlock VaultR to create passkey.", "NotAllowedError");
+      // Explicit user cancellation
+      if (res?.cancelled) {
+        throw new DOMException(res.error || "Passkey creation cancelled by user", "NotAllowedError");
       }
 
-      // Not handled (user dismissed prompt, passkeys disabled, or error) — do NOT open browser prompt
+      // Not handled — throw NotAllowedError without looping
       throw new DOMException(
         res?.error || "VaultR passkey creation could not be completed.",
         "NotAllowedError"
@@ -323,25 +328,9 @@
       return originalGet ? originalGet(options) : null;
     }
 
-    // Do NOT delegate conditional mediation to originalGet!
-    // Calling originalGet causes Chrome to display the browser's in-built passkey prompt.
-    // Return a quiet pending Promise that stays dormant and cleanly aborts when the RP cancels.
+    // Preserve native browser conditional mediation UI (autocomplete="webauthn") cleanly
     if (options.mediation === "conditional") {
-      if (options.signal?.aborted) {
-        throw new DOMException("The operation was aborted.", "AbortError");
-      }
-      return new Promise<Credential | null>((resolve, reject) => {
-        const onAbort = () => {
-          options.signal?.removeEventListener("abort", onAbort);
-          reject(new DOMException("The operation was aborted.", "AbortError"));
-        };
-        options.signal?.addEventListener("abort", onAbort, { once: true });
-        const timeoutMs = options.publicKey?.timeout || 60000;
-        setTimeout(() => {
-          options.signal?.removeEventListener("abort", onAbort);
-          resolve(null);
-        }, Math.min(timeoutMs, 120000));
-      });
+      return originalGet(options);
     }
 
     if (options.signal?.aborted) {
@@ -418,25 +407,17 @@
         throw new DOMException(res.error || "VaultR passkey assertion failed", "NotAllowedError");
       }
 
-      // User explicitly clicked "Use Browser" — only legitimate handoff to browser
-      if (res?.useBrowser) {
+      // Transparently fall back to browser/OS WebAuthn when user chose Browser/Security Key,
+      // VaultR is locked/disabled, or VaultR holds no matching passkey for this RP (#53)
+      if (res?.useBrowser || res?.fallbackToBrowser || res?.timeout) {
         return originalGet ? originalGet(options) : null;
       }
 
-      // Vault is locked — do NOT open browser prompt, surface error
-      if (res?.error === "locked") {
-        throw new DOMException("Vault is locked. Unlock VaultR to sign in with passkey.", "NotAllowedError");
-      }
-
-      // No passkey found in VaultR for this RP — do NOT open browser prompt
-      // The RP registered this passkey with VaultR; handing off to the browser would
-      // show Windows Hello with no key to offer (or worse, offer a stale OS-level passkey).
-      if (!res?.handled) {
-        throw new DOMException(
-          res?.error || "No VaultR passkey found for this site. Please re-register your passkey.",
-          "NotAllowedError"
-        );
-      }
+      // User explicitly cancelled the VaultR passkey prompt
+      throw new DOMException(
+        res?.error || "Passkey sign-in cancelled by user.",
+        "NotAllowedError"
+      );
     } catch (err: any) {
       if (err instanceof DOMException || err?.name === "NotAllowedError" || err?.name === "AbortError") {
         throw err;

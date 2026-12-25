@@ -7,6 +7,7 @@
  */
 
 import { deriveKey, encrypt, decrypt } from "@vaultr/core";
+import { sanitizeServerUrl } from "./url-safety";
 
 export const PIN_DATA_KEY = "vaultr_pin_blob";
 export const PIN_ENABLED_KEY = "vaultr_pin_enabled";
@@ -105,15 +106,12 @@ export async function setupPin(
       return { success: false, error: "Master password is required to configure PIN unlock." };
     }
 
-    // 1. Generate 16-byte random salt
+    // 1. Generate 16-byte cryptographically random salt
     const saltBytes = new Uint8Array(16);
-    if (typeof globalThis !== "undefined" && globalThis.crypto?.getRandomValues) {
-      globalThis.crypto.getRandomValues(saltBytes);
-    } else {
-      for (let i = 0; i < 16; i++) {
-        saltBytes[i] = Math.floor(Math.random() * 256);
-      }
+    if (typeof globalThis === "undefined" || !globalThis.crypto?.getRandomValues) {
+      return { success: false, error: "Cryptographically secure random generator unavailable." };
     }
+    globalThis.crypto.getRandomValues(saltBytes);
     const salt = uint8ArrayToBase64(saltBytes);
 
     // 2. Derive AES-GCM key from PIN and salt
@@ -124,9 +122,9 @@ export async function setupPin(
 
     // 4. Optionally fetch current lastPasswordChangedAt from server
     let lastPasswordChangedAt: string | null = null;
-    if (serverUrl) {
+    const cleanUrl = sanitizeServerUrl(serverUrl);
+    if (cleanUrl) {
       try {
-        const cleanUrl = serverUrl.replace(/\/+$/, "");
         const controller = new AbortController();
         const timeout = setTimeout(() => controller.abort(), 3000);
         const res = await fetch(`${cleanUrl}/api/vault/profile`, {
@@ -164,13 +162,13 @@ export async function setupPin(
 
 /** Check if remote password has changed since PIN was enrolled. */
 export async function checkStalePin(serverUrl: string): Promise<boolean> {
-  if (!serverUrl) return false;
+  const cleanUrl = sanitizeServerUrl(serverUrl);
+  if (!cleanUrl) return false;
   try {
     const isConfigured = await isPinSet();
     if (!isConfigured) return false;
 
     const storedChangedAt = await getStoredPinPasswordChangedAt();
-    const cleanUrl = serverUrl.replace(/\/+$/, "");
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 3500);
     const profRes = await fetch(`${cleanUrl}/api/vault/profile`, {
