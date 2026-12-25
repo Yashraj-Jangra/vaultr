@@ -37,6 +37,9 @@ jobs:
       - name: Typecheck @vaultr/core
         run: npm run build --prefix packages/core
 
+      - name: Run @vaultr/core unit tests
+        run: npm test
+
       - name: Typecheck root Next.js app
         run: npx tsc --noEmit
 

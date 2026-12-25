@@ -14,6 +14,46 @@ import { NextRequest, NextResponse } from "next/server";
  * (e.g. exp://... in Expo Go or vaultr:// in standalone builds),
  * allowing WebBrowser.openAuthSessionAsync to intercept the result.
  */
+const DEFAULT_APP_CALLBACK = "vaultr://auth-callback";
+
+function escapeHtmlAttr(value: string): string {
+  return value
+    .replace(/&/g, "&amp;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;");
+}
+
+function parseSafeMobileCallback(rawState: string): URL {
+  const fallback = new URL(DEFAULT_APP_CALLBACK);
+  if (!rawState || /[\r\n\0\t]/.test(rawState)) {
+    return fallback;
+  }
+
+  try {
+    const parsed = new URL(rawState);
+    if (parsed.username || parsed.password) {
+      return fallback;
+    }
+
+    if (parsed.protocol === "exp:" || parsed.protocol === "vaultr:") {
+      return parsed;
+    }
+
+    if (
+      parsed.protocol === "http:" &&
+      (parsed.hostname === "localhost" || parsed.hostname === "127.0.0.1")
+    ) {
+      return parsed;
+    }
+
+    return fallback;
+  } catch {
+    return fallback;
+  }
+}
+
 export async function GET(req: NextRequest) {
   try {
     const searchParams = req.nextUrl.searchParams;
@@ -21,37 +61,27 @@ export async function GET(req: NextRequest) {
     const idToken = searchParams.get("id_token") || "";
     const error = searchParams.get("error_description") || searchParams.get("error") || "";
 
-    // The app's private deep link was passed in the OAuth state parameter
+    // Validate the app's return URI strictly using URL parsing before redirecting
     const rawState = searchParams.get("state") || "";
-    let appUrl = "vaultr://auth-callback";
+    const parsedTarget = parseSafeMobileCallback(rawState);
 
-    if (
-      rawState &&
-      (rawState.startsWith("exp://") ||
-        rawState.startsWith("vaultr://") ||
-        rawState.startsWith("http://localhost") ||
-        rawState.startsWith("http://127.0.0.1"))
-    ) {
-      appUrl = rawState;
-    }
+    if (code) parsedTarget.searchParams.set("code", code);
+    if (idToken) parsedTarget.searchParams.set("id_token", idToken);
+    if (error) parsedTarget.searchParams.set("error", error);
 
-    const joiner = appUrl.includes("?") ? "&" : "?";
-    const redirectParams = new URLSearchParams();
-    if (code) redirectParams.set("code", code);
-    if (idToken) redirectParams.set("id_token", idToken);
-    if (error) redirectParams.set("error", error);
+    const safeTarget = parsedTarget.toString();
+    const escapedTarget = escapeHtmlAttr(safeTarget);
 
-    const target = `${appUrl}${joiner}${redirectParams.toString()}`;
-
-    // Return both HTTP 302 and HTML meta refresh/script redirect
+    // HTTP 302 Location handles native OS redirect interception; escaped link provides fallback without inline script execution
     return new NextResponse(
-      `<!DOCTYPE html><html><head><meta http-equiv="refresh" content="0;url=${target}"><script>window.location.replace(${JSON.stringify(target)});</script></head><body style="background:#09090b;color:#a1a1aa;font-family:sans-serif;text-align:center;padding:40px;">Redirecting back to Vaultr app...</body></html>`,
+      `<!DOCTYPE html><html><head><meta charset="utf-8"><meta http-equiv="refresh" content="0;url=${escapedTarget}"></head><body style="background:#09090b;color:#a1a1aa;font-family:sans-serif;text-align:center;padding:40px;"><p>Redirecting back to Vaultr app...</p><p><a href="${escapedTarget}" style="color:#f4f4f5;">Continue to Vaultr</a></p></body></html>`,
       {
         status: 302,
         headers: {
-          Location: target,
+          Location: safeTarget,
           "Content-Type": "text/html; charset=utf-8",
           "Cache-Control": "no-store, max-age=0",
+          "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'",
         },
       }
     );

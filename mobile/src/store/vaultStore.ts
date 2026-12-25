@@ -3,7 +3,7 @@ import { VaultItem, VaultrApiClient, deriveKey, resolveKdfParams, decrypt, encry
 import { cacheVaultItems, getCachedVaultItems, clearCachedVaultItems } from "../services/sync";
 import { unlockWithBiometrics, clearBiometricPassword, getStoredPasswordChangedAt, setStoredPasswordChangedAt, clearStoredPasswordChangedAt } from "../services/biometrics";
 import { saveAccountSession, getSavedAccountSession, clearAccountSession, AccountUser } from "../services/auth";
-import { syncAutofillCredentials, clearAutofillCredentials, getPendingPasskeys, acknowledgePendingPasskeys } from "../services/autofill";
+import { syncAutofillCredentials, clearAutofillCredentials, lockAutofillSession, getPendingPasskeys, acknowledgePendingPasskeys, getPendingLogins, acknowledgePendingLogins } from "../services/autofill";
 import { probeServerConnection, startConnectivityMonitor } from "../services/connectivity";
 import { Platform, NativeModules } from "react-native";
 import AsyncStorage from "@react-native-async-storage/async-storage";
@@ -242,7 +242,8 @@ export const useVaultStore = create<VaultState>((set, get) => ({
         if (get().isUnlocked) {
           get().fetchItems().catch(() => {});
         }
-      }
+      },
+      () => get().isOnline
     );
   },
 
@@ -811,9 +812,9 @@ export const useVaultStore = create<VaultState>((set, get) => ({
   },
 
   lock: () => {
-    // 🛡️ Note: Do NOT wipe native AutofillCredentialStore on lock.
-    // The native store retains encrypted/cached credentials and auto-locks,
-    // allowing Android Credential Manager to show passkeys and prompt for biometric unlock.
+    // 🛡️ Invalidate native unlocked state while keeping encrypted cached credentials
+    // so Android Autofill / Credential Manager require fresh biometric unlock.
+    lockAutofillSession().catch(() => {});
     set({
       items: [],
       cryptoKey: null,
@@ -1007,17 +1008,29 @@ export const useVaultStore = create<VaultState>((set, get) => ({
       throw new Error("Internet connection is required to create folders.");
     }
     const api = getApiClient();
-    await api.createFolder(trimmed);
+    const res = await api.createFolder(trimmed);
 
-    const parts = trimmed.split("/").filter(Boolean);
-    const toAdd: string[] = [];
-    let curr = "";
-    for (const p of parts) {
-      curr = curr ? `${curr}/${p}` : p;
-      toAdd.push(curr);
+    const canonical =
+      typeof res?.folder === "string" && res.folder.trim()
+        ? res.folder.trim()
+        : trimmed.split("/").map((s) => s.trim()).filter(Boolean).join("/");
+
+    let next: string[];
+    if (Array.isArray(res?.customFolders)) {
+      next = Array.from(
+        new Set<string>(res.customFolders.filter((f): f is string => typeof f === "string" && Boolean(f)))
+      ).sort();
+    } else {
+      const parts = canonical.split("/").filter(Boolean);
+      const toAdd: string[] = [];
+      let curr = "";
+      for (const p of parts) {
+        curr = curr ? `${curr}/${p}` : p;
+        toAdd.push(curr);
+      }
+      next = Array.from(new Set<string>([...customFolders, ...toAdd])).sort();
     }
 
-    const next = Array.from(new Set([...customFolders, ...toAdd])).sort();
     set({ customFolders: next });
     if (accountUser?.id) {
       try {
@@ -1031,8 +1044,11 @@ export const useVaultStore = create<VaultState>((set, get) => ({
     if (!isOnline) {
       throw new Error("Internet connection is required to rename folders.");
     }
+    const normTo = to.split("/").map((s) => s.trim()).filter(Boolean).join("/");
+    if (!from || !normTo || from === normTo) return;
+
     const api = getApiClient();
-    await api.renameFolder(from, to);
+    const res = await api.renameFolder(from, normTo);
 
     const fromPrefix = `${from}/`;
     const fromLen = from.length;
@@ -1040,22 +1056,29 @@ export const useVaultStore = create<VaultState>((set, get) => ({
     const updatedItems = items.map((item) => {
       if (!item.folder) return item;
       if (item.folder === from) {
-        return { ...item, folder: to, updatedAt: new Date().toISOString() };
+        return { ...item, folder: normTo, updatedAt: new Date().toISOString() };
       }
       if (item.folder.startsWith(fromPrefix)) {
         const sub = item.folder.slice(fromLen);
-        return { ...item, folder: `${to}${sub}`, updatedAt: new Date().toISOString() };
+        return { ...item, folder: `${normTo}${sub}`, updatedAt: new Date().toISOString() };
       }
       return item;
     });
 
-    const updatedCustom = customFolders.map((f) => {
-      if (f === from) return to;
-      if (f.startsWith(fromPrefix)) return `${to}${f.slice(fromLen)}`;
-      return f;
-    });
+    const nextCustom = Array.isArray(res?.customFolders)
+      ? Array.from(
+          new Set<string>(res.customFolders.filter((f): f is string => typeof f === "string" && Boolean(f)))
+        ).sort()
+      : Array.from(
+          new Set<string>(
+            customFolders.map((f) => {
+              if (f === from) return normTo;
+              if (f.startsWith(fromPrefix)) return `${normTo}${f.slice(fromLen)}`;
+              return f;
+            })
+          )
+        ).sort();
 
-    const nextCustom = Array.from(new Set(updatedCustom)).sort();
     set({ items: updatedItems, customFolders: nextCustom });
     await cacheVaultItems(updatedItems, accountUser?.id);
     if (accountUser?.id) {
@@ -1484,21 +1507,82 @@ async function ingestPendingPasskeys(knownCredIds?: Set<string>) {
   }
 }
 
+/** Ingests any logins captured by Android Autofill SaveRequest, encrypts them, and saves to vault. */
+async function ingestPendingLogins(knownLoginSignatures?: Set<string>) {
+  const { cryptoKey, isOnline } = useVaultStore.getState();
+  if (!cryptoKey || !isOnline) return;
+
+  try {
+    const pending = await getPendingLogins();
+    if (!pending || pending.length === 0) return;
+
+    const acknowledgedIds: string[] = [];
+
+    for (const entry of pending) {
+      if (!entry.password) continue;
+      const domainNorm = (entry.domain || "").trim().toLowerCase();
+      const userNorm = (entry.username || "").trim().toLowerCase();
+      const sig = `${domainNorm}::${userNorm}::${entry.password}`;
+
+      if (knownLoginSignatures?.has(sig)) {
+        acknowledgedIds.push(entry.id);
+        continue;
+      }
+
+      const rawDomain = (entry.domain || "").trim();
+      const isAndroidApp = rawDomain.toLowerCase().startsWith("androidapp:");
+      const url = rawDomain && !isAndroidApp
+        ? (rawDomain.startsWith("http://") || rawDomain.startsWith("https://") ? rawDomain : `https://${rawDomain}`)
+        : "";
+      const name = entry.name || (isAndroidApp ? rawDomain.slice("androidapp:".length) : rawDomain) || "Saved Login";
+
+      try {
+        const created = await useVaultStore.getState().createItem({
+          name,
+          template: "login",
+          domain: rawDomain || undefined,
+          unencryptedPayload: {
+            name,
+            template: "login" as Template,
+            username: entry.username || "",
+            password: entry.password,
+            url,
+          },
+        });
+        if (created && created.id) {
+          acknowledgedIds.push(entry.id);
+          knownLoginSignatures?.add(sig);
+        }
+      } catch (createErr) {
+        console.warn("[VaultStore] Failed to save pending autofill login:", createErr);
+      }
+    }
+
+    if (acknowledgedIds.length > 0) {
+      await acknowledgePendingLogins(acknowledgedIds);
+    }
+  } catch (err) {
+    console.warn("[VaultStore] Failed to ingest pending logins:", err);
+  }
+}
+
 /** Decrypts active login entries in background and syncs credentials to native AutofillCredentialStore. */
 async function syncAutofillStore() {
   const { items, cryptoKey } = useVaultStore.getState();
   if (!cryptoKey) return;
 
   const timeoutStr = await AsyncStorage.getItem("vaultr_auto_lock_timeout");
-  const timeoutMinutes = parseInt(timeoutStr || "5", 10) || 5;
+  const parsedTimeout = timeoutStr !== null ? Number.parseInt(timeoutStr, 10) : Number.NaN;
+  const timeoutMinutes = Number.isNaN(parsedTimeout) ? 5 : parsedTimeout;
 
   const loginItems = items.filter((i) => {
     if (i.deletedAt) return false;
     const tmpl = i.template || "login";
-    return tmpl === "login" || (i as any).isPasskey || i.tags?.includes("passkey");
+    return tmpl === "login" || (i as any).isPasskey || Boolean(i.tags?.includes("passkey"));
   });
   const datasets: any[] = [];
   const knownPasskeyCredIds = new Set<string>();
+  const knownLoginSignatures = new Set<string>();
 
   for (const item of loginItems) {
     try {
@@ -1533,6 +1617,12 @@ async function syncAutofillStore() {
           } catch {}
         }
 
+        if (p.password) {
+          knownLoginSignatures.add(
+            `${(domain || "").trim().toLowerCase()}::${(p.username || "").trim().toLowerCase()}::${p.password}`
+          );
+        }
+
         datasets.push({
           id: item.id,
           name: item.name,
@@ -1552,8 +1642,9 @@ async function syncAutofillStore() {
     } catch {}
   }
 
-  // Ingest any passkeys created via Android Credential Manager while app was idle
+  // Ingest passkeys and saved logins captured natively while app was idle
   await ingestPendingPasskeys(knownPasskeyCredIds);
+  await ingestPendingLogins(knownLoginSignatures);
 
   await syncAutofillCredentials(datasets, timeoutMinutes);
 }

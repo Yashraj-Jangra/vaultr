@@ -365,10 +365,15 @@ function ItemRow({ item, onDecrypt, onAutofill, onEdit, onDelete, onToggleFavori
   const [expanded, setExpanded] = useState(false);
 
   useEffect(() => {
-    if (item.unencryptedPayload && !decrypted) {
-      setDecrypted(item.unencryptedPayload);
-    }
-  }, [item.unencryptedPayload]);
+    setDecrypted(item.unencryptedPayload || null);
+  }, [item.id, item.unencryptedPayload]);
+
+  useEffect(() => {
+    return () => {
+      setDecrypted(null);
+      setExpanded(false);
+    };
+  }, []);
 
   const handleExpand = useCallback(async () => {
     const next = !expanded;

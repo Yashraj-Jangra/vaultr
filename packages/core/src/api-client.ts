@@ -4,6 +4,7 @@
  */
 
 import { VaultItem, NewVaultItemPayload, BatchAction } from "./types";
+import { stripTrailingChar } from "./string-utils";
 
 export interface ApiClientOptions {
   baseUrl: string;
@@ -19,7 +20,7 @@ export class VaultrApiClient {
   private fetchImpl: typeof fetch;
 
   constructor(options: ApiClientOptions) {
-    this.baseUrl = options.baseUrl.replace(/\/+$/, "");
+    this.baseUrl = stripTrailingChar(options.baseUrl, "/");
     this.getToken = options.getToken;
     this.getCookies = options.getCookies;
     const fn = options.customFetch || globalThis.fetch;
@@ -157,16 +158,16 @@ export class VaultrApiClient {
   }
 
   /** Rename a folder across all items (PATCH /api/vault/folders) */
-  async renameFolder(from: string, to: string): Promise<{ updated: number }> {
-    return this.request<{ updated: number }>("/api/vault/folders", {
+  async renameFolder(from: string, to: string): Promise<{ updated: number; customFolders?: string[] }> {
+    return this.request<{ updated: number; customFolders?: string[] }>("/api/vault/folders", {
       method: "PATCH",
       body: JSON.stringify({ from, to }),
     });
   }
 
   /** Delete a folder (DELETE /api/vault/folders) */
-  async deleteFolder(name: string, disposition: "uncategorize" | "trash" = "uncategorize"): Promise<{ updated: number; disposition: string }> {
-    return this.request<{ updated: number; disposition: string }>("/api/vault/folders", {
+  async deleteFolder(name: string, disposition: "uncategorize" | "trash" = "uncategorize"): Promise<{ updated: number; disposition: string; customFolders?: string[] }> {
+    return this.request<{ updated: number; disposition: string; customFolders?: string[] }>("/api/vault/folders", {
       method: "DELETE",
       body: JSON.stringify({ name, disposition }),
     });

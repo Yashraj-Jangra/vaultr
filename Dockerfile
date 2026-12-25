@@ -5,8 +5,8 @@ FROM node:20-alpine
 WORKDIR /app
 ENV NODE_ENV=production
 
-# Install openssl for DB connectivity
-RUN apk add --no-cache openssl
+# Install openssl and postgresql-client for DB connectivity & backups
+RUN apk add --no-cache openssl postgresql-client
 
 # Install production dependencies natively for this architecture
 COPY package*.json ./

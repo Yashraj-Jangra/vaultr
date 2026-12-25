@@ -1,6 +1,7 @@
 export const runtime = "nodejs";
 
 import { NextRequest, NextResponse } from "next/server";
+import { z } from "zod";
 import { verifyUserToken } from "@/lib/auth/verifyUser";
 import { verifyOtp } from "@/lib/linkOtpStore";
 import { auth } from "@/lib/auth/auth";
@@ -12,30 +13,51 @@ const RATE_LIMIT_OPTIONS = {
   windowMs: 10 * 60 * 1000, // 5 attempts per 10 minutes
 };
 
+const verifyBodySchema = z.object({
+  otp: z.string().trim().min(1, "Verification code is required"),
+  password: z.string().min(8, "Password must be at least 8 characters"),
+});
+
 export async function POST(req: NextRequest) {
   try {
     const user = await verifyUserToken(req);
 
     const clientIp = getClientIp(req);
-    const rlKey = `link_password_verify:${user.id}:${clientIp}`;
-    const rl = rateLimit(rlKey, RATE_LIMIT_OPTIONS);
-    const headers = getRateLimitHeaders(rl);
-
-    if (!rl.success) {
+    const userRl = rateLimit(`link_password_verify:user:${user.id}`, RATE_LIMIT_OPTIONS);
+    if (!userRl.success) {
       return NextResponse.json(
         { error: "Too many verification attempts. Please wait before trying again." },
-        { status: 429, headers }
+        { status: 429, headers: getRateLimitHeaders(userRl) }
       );
     }
 
-    const { otp, password } = await req.json();
+    const ipRl = rateLimit(`link_password_verify:ip:${clientIp}`, {
+      limit: RATE_LIMIT_OPTIONS.limit * 2,
+      windowMs: RATE_LIMIT_OPTIONS.windowMs,
+    });
+    const headers = getRateLimitHeaders(userRl);
 
-    if (!otp) {
-      return NextResponse.json({ error: "Verification code is required" }, { status: 400, headers });
+    if (!ipRl.success) {
+      return NextResponse.json(
+        { error: "Too many verification attempts. Please wait before trying again." },
+        { status: 429, headers: getRateLimitHeaders(ipRl) }
+      );
     }
-    if (!password || password.length < 8) {
-      return NextResponse.json({ error: "Password must be at least 8 characters" }, { status: 400, headers });
+
+    let rawBody: unknown;
+    try {
+      rawBody = await req.json();
+    } catch {
+      return NextResponse.json({ error: "Invalid JSON request body" }, { status: 400, headers });
     }
+
+    const parsed = verifyBodySchema.safeParse(rawBody);
+    if (!parsed.success) {
+      const msg = parsed.error.issues[0]?.message || "Invalid verification request";
+      return NextResponse.json({ error: msg }, { status: 400, headers });
+    }
+
+    const { otp, password } = parsed.data;
 
     const isValid = await verifyOtp(user.id, otp);
     if (!isValid) {

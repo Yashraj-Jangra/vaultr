@@ -4,6 +4,7 @@ import React, { useState, useRef, useEffect, ChangeEvent } from "react";
 import Papa from "papaparse";
 import { useAuth } from "@/hooks/useAuth";
 import { useVault } from "@/context/VaultContext";
+import { endVaultAuthSession } from "@/hooks/useVaultSession";
 import { useCrypto, deriveKey } from "@/hooks/useCrypto";
 import { Button } from "@/components/ui/Button";
 import { Input } from "@/components/ui/Input";
@@ -598,7 +599,11 @@ export default function DataSettingsPage() {
         }
       }
 
-      const res = await fetch("/api/vault/schedule-delete", { method: "POST" });
+      const res = await fetch("/api/vault/schedule-delete", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ confirm: "DELETE" }),
+      });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || "Failed to schedule deletion");
 
@@ -646,8 +651,21 @@ export default function DataSettingsPage() {
     if (deleteAccountConfirm !== "DELETE ACCOUNT") return;
     setDeletingAccount(true);
     try {
-      const res = await fetch("/api/vault/profile", { method: "DELETE" });
-      if (!res.ok) throw new Error("Account deletion failed");
+      const res = await fetch("/api/settings/delete-account", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+      });
+      if (!res.ok) {
+        const errData = await res.json().catch(() => null);
+        throw new Error(errData?.error || "Account deletion failed");
+      }
+      if (user?.id) {
+        endVaultAuthSession(user.id);
+        try {
+          localStorage.removeItem(`vaultr_custom_folders_${user.id}`);
+          localStorage.removeItem(`vaultr_autolock_min_${user.id}`);
+        } catch {}
+      }
       window.location.href = "/auth";
     } catch (err: any) {
       setAccountDeleteMsg({ text: err.message || "Failed to delete account.", ok: false });

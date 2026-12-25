@@ -20,10 +20,12 @@ export async function GET(req: NextRequest) {
     await verifyAdminToken(req);
 
     const { searchParams } = req.nextUrl;
-    const userId  = searchParams.get("userId") ?? undefined;
-    const page    = Math.max(1, Number(searchParams.get("page")  ?? 1));
-    const limit   = Math.min(100, Math.max(1, Number(searchParams.get("limit") ?? 50)));
-    const offset  = (page - 1) * limit;
+    const userId   = searchParams.get("userId") ?? undefined;
+    const rawPage  = Number.parseInt(searchParams.get("page") ?? "1", 10);
+    const rawLimit = Number.parseInt(searchParams.get("limit") ?? "50", 10);
+    const page     = Number.isFinite(rawPage) && rawPage >= 1 ? rawPage : 1;
+    const limit    = Number.isFinite(rawLimit) ? Math.min(100, Math.max(1, rawLimit)) : 50;
+    const offset   = (page - 1) * limit;
 
     // Build query
     const conditions = userId

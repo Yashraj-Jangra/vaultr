@@ -30,6 +30,24 @@ const DeleteFolderSchema = z.object({
   disposition: z.enum(["uncategorize", "trash"]).default("uncategorize"),
 });
 
+function normalizeFolderPath(raw: string): { path: string; segments: string[] } | { error: string } {
+  const segments = raw
+    .split("/")
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+  if (segments.length === 0) {
+    return { error: "Folder path cannot be empty" };
+  }
+  if (segments.some((s) => s === "." || s === "..")) {
+    return { error: "Folder path contains invalid traversal segment" };
+  }
+  if (segments.length > 3) {
+    return { error: "Folder paths can have at most 3 levels (e.g. Work/Projects/Alpha)" };
+  }
+  return { path: segments.join("/"), segments };
+}
+
 async function getStoredCustomFolders(userId: string): Promise<string[]> {
   try {
     const profile = await db
@@ -123,7 +141,12 @@ export async function GET(req: NextRequest) {
 export async function POST(req: NextRequest) {
   try {
     const user = await verifyUserToken(req);
-    const body = await req.json();
+    let body: unknown;
+    try {
+      body = await req.json();
+    } catch {
+      return NextResponse.json({ error: "Invalid JSON request body" }, { status: 400 });
+    }
 
     const parsed = CreateFolderSchema.safeParse(body);
     if (!parsed.success) {
@@ -133,19 +156,15 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const trimmed = parsed.data.name.trim();
-    const segments = trimmed.split("/").filter(Boolean);
-    if (segments.length > 3) {
-      return NextResponse.json(
-        { error: "Folder paths can have at most 3 levels (e.g. Work/Projects/Alpha)" },
-        { status: 422 }
-      );
+    const normalized = normalizeFolderPath(parsed.data.name);
+    if ("error" in normalized) {
+      return NextResponse.json({ error: normalized.error }, { status: 422 });
     }
 
-    const fullPath = segments.join("/");
+    const fullPath = normalized.path;
     const newPaths: string[] = [];
-    for (let i = 1; i <= segments.length; i++) {
-      newPaths.push(segments.slice(0, i).join("/"));
+    for (let i = 1; i <= normalized.segments.length; i++) {
+      newPaths.push(normalized.segments.slice(0, i).join("/"));
     }
 
     const current = await getStoredCustomFolders(user.id);
@@ -163,7 +182,12 @@ export async function POST(req: NextRequest) {
 export async function PATCH(req: NextRequest) {
   try {
     const user = await verifyUserToken(req);
-    const body = await req.json();
+    let body: unknown;
+    try {
+      body = await req.json();
+    } catch {
+      return NextResponse.json({ error: "Invalid JSON request body" }, { status: 400 });
+    }
 
     const parsed = RenameFolderSchema.safeParse(body);
     if (!parsed.success) {
@@ -173,18 +197,16 @@ export async function PATCH(req: NextRequest) {
       );
     }
 
-    const { from, to } = parsed.data;
+    const from = parsed.data.from;
+    const normTo = normalizeFolderPath(parsed.data.to);
+    if ("error" in normTo) {
+      return NextResponse.json({ error: normTo.error }, { status: 422 });
+    }
+
+    const to = normTo.path;
 
     if (from === to) {
       return NextResponse.json({ updated: 0 });
-    }
-
-    const segments = to.split("/").filter(Boolean);
-    if (segments.length > 3) {
-      return NextResponse.json(
-        { error: "Folder paths can have at most 3 levels (e.g. Work/Projects/Alpha)" },
-        { status: 422 }
-      );
     }
 
     const fromPrefix = `${from}/`;
@@ -196,7 +218,7 @@ export async function PATCH(req: NextRequest) {
       .set({
         folder: sql`CASE 
           WHEN ${vaultItems.folder} = ${from} THEN ${to}::text
-          WHEN ${vaultItems.folder} LIKE ${fromPrefix + "%"} THEN ${to} || substring(${vaultItems.folder} from ${fromLen})
+          WHEN starts_with(${vaultItems.folder}, ${fromPrefix}) THEN ${to} || substring(${vaultItems.folder} from ${fromLen})
           ELSE ${vaultItems.folder}
         END`,
         updatedAt: new Date(),
@@ -234,7 +256,12 @@ export async function PATCH(req: NextRequest) {
 export async function DELETE(req: NextRequest) {
   try {
     const user = await verifyUserToken(req);
-    const body = await req.json();
+    let body: unknown;
+    try {
+      body = await req.json();
+    } catch {
+      return NextResponse.json({ error: "Invalid JSON request body" }, { status: 400 });
+    }
 
     const parsed = DeleteFolderSchema.safeParse(body);
     if (!parsed.success) {
@@ -244,7 +271,8 @@ export async function DELETE(req: NextRequest) {
       );
     }
 
-    const { name, disposition } = parsed.data;
+    const name = parsed.data.name;
+    const { disposition } = parsed.data;
     const now = new Date();
     const namePrefix = `${name}/`;
 

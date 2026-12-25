@@ -20,16 +20,26 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: "Session has no email address associated" }, { status: 400 });
     }
 
-    // Rate limit by userId and client IP
+    // Rate limit by both authenticated userId and client IP
     const clientIp = getClientIp(req);
-    const rlKey = `link_password_send_otp:${user.id}:${clientIp}`;
-    const rl = rateLimit(rlKey, RATE_LIMIT_OPTIONS);
-    const headers = getRateLimitHeaders(rl);
-
-    if (!rl.success) {
+    const userRl = rateLimit(`link_password_send_otp:user:${user.id}`, RATE_LIMIT_OPTIONS);
+    if (!userRl.success) {
       return NextResponse.json(
         { error: "Too many OTP requests. Please wait a few minutes before trying again." },
-        { status: 429, headers }
+        { status: 429, headers: getRateLimitHeaders(userRl) }
+      );
+    }
+
+    const ipRl = rateLimit(`link_password_send_otp:ip:${clientIp}`, {
+      limit: RATE_LIMIT_OPTIONS.limit * 2,
+      windowMs: RATE_LIMIT_OPTIONS.windowMs,
+    });
+    const headers = getRateLimitHeaders(userRl);
+
+    if (!ipRl.success) {
+      return NextResponse.json(
+        { error: "Too many OTP requests. Please wait a few minutes before trying again." },
+        { status: 429, headers: getRateLimitHeaders(ipRl) }
       );
     }
 

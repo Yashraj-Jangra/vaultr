@@ -1,3 +1,6 @@
+import { parse as parsePublicSuffix } from "tldts";
+import { stripTrailingChar } from "./string-utils";
+
 export const KNOWN_BRANDS: Record<string, string> = {
   // User Requested & High Priority
   supabase: "supabase.com",
@@ -335,23 +338,28 @@ export function isWebProtocol(protocol?: string): boolean {
   return p === "http:" || p === "https:" || p === "http" || p === "https";
 }
 
+const INTERNAL_BROWSER_HOSTS = new Set([
+  "newtab",
+  "new-tab-page",
+  "blank",
+  "about",
+  "extensions",
+  "settings",
+  "flags",
+  "history",
+  "downloads",
+  "bookmarks",
+  "chrome",
+  "edge",
+  "chrome-extension",
+  "chrome-untrusted",
+]);
+
 export function isInternalBrowserHost(hostname?: string): boolean {
   if (!hostname) return true;
   const h = hostname.toLowerCase().trim();
   if (!h || h.includes("://")) return true;
-  const internalHosts = [
-    "newtab",
-    "new-tab-page",
-    "blank",
-    "about",
-    "extensions",
-    "settings",
-    "flags",
-    "history",
-    "downloads",
-    "bookmarks",
-  ];
-  return internalHosts.includes(h) || h.startsWith("chrome") || h.startsWith("edge");
+  return INTERNAL_BROWSER_HOSTS.has(h);
 }
 
 export function isWebPageUrl(rawUrl?: string): boolean {
@@ -386,127 +394,202 @@ export function isWebPageUrl(rawUrl?: string): boolean {
   return !isInternalBrowserHost(str);
 }
 
+const IPV4_REGEX = /^(?:(?:25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.){3}(?:25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)$/;
+
+/**
+ * Validates and canonicalizes an IPv6 literal (bare or bracketed) to RFC 5952 lowercase form.
+ * Returns null for non-IPv6 inputs such as "db:5432" or "cafe:8080".
+ */
+function canonicalizeIpv6(raw: string): string | null {
+  if (!raw) return null;
+  let clean = raw.trim().toLowerCase();
+  if (clean.startsWith("[") && clean.endsWith("]")) {
+    clean = clean.slice(1, -1);
+  }
+  if (!clean || !clean.includes(":") || !/^[0-9a-f:.]+$/.test(clean)) {
+    return null;
+  }
+
+  // Valid IPv6 addresses always contain at least 2 colons
+  if (clean.split(":").length - 1 < 2) {
+    return null;
+  }
+
+  const doubleColonParts = clean.split("::");
+  if (doubleColonParts.length > 2) return null;
+
+  const isHexHextet = (chunk: string) => /^[0-9a-f]{1,4}$/.test(chunk);
+  const parseSide = (side: string, allowIpv4Tail: boolean): number => {
+    if (!side) return 0;
+    const chunks = side.split(":");
+    let groups = 0;
+    for (let i = 0; i < chunks.length; i++) {
+      const chunk = chunks[i];
+      if (!chunk) return -1;
+      if (allowIpv4Tail && i === chunks.length - 1 && chunk.includes(".")) {
+        if (!IPV4_REGEX.test(chunk)) return -1;
+        groups += 2;
+      } else if (isHexHextet(chunk)) {
+        groups += 1;
+      } else {
+        return -1;
+      }
+    }
+    return groups;
+  };
+
+  if (doubleColonParts.length === 2) {
+    const leftGroups = parseSide(doubleColonParts[0], false);
+    const rightGroups = parseSide(doubleColonParts[1], true);
+    if (leftGroups < 0 || rightGroups < 0 || leftGroups + rightGroups >= 8) {
+      return null;
+    }
+  } else {
+    if (parseSide(clean, true) !== 8) return null;
+  }
+
+  try {
+    const parsed = new URL(`http://[${clean}]`);
+    const h = parsed.hostname.toLowerCase();
+    if (h.startsWith("[") && h.endsWith("]")) {
+      return h.slice(1, -1);
+    }
+  } catch {
+    return null;
+  }
+
+  return clean;
+}
+
 /**
  * Detects whether a hostname string is an IPv4 or IPv6 address.
  */
 export function isIpAddress(host: string): boolean {
   if (!host) return false;
   const clean = host.trim().toLowerCase().replace(/^\[/, "").replace(/\]$/, "");
-  
-  // IPv4 regex (0.0.0.0 to 255.255.255.255)
-  const ipv4Regex = /^(?:(?:25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.){3}(?:25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)$/;
-  if (ipv4Regex.test(clean)) return true;
 
-  // IPv6 detection (contains colons and valid hex chunks or ::)
-  if (clean.includes(":") && /^[0-9a-f:]+$/.test(clean)) {
-    return true;
-  }
-
-  return false;
+  if (IPV4_REGEX.test(clean)) return true;
+  return canonicalizeIpv6(clean) !== null;
 }
+
+const OPAQUE_NON_WEB_PREFIXES = [
+  "chrome://",
+  "chrome-extension://",
+  "edge://",
+  "about:",
+  "file://",
+  "view-source:",
+  "brave://",
+  "vivaldi://",
+  "data:",
+  "javascript:",
+  "vbscript:",
+  "blob:",
+  "mailto:",
+  "tel:",
+  "androidapp:",
+  "android://",
+];
 
 /**
  * Extracts a normalized domain hostname from a raw URL or domain string.
- * Strips scheme, path, query parameters, port numbers, and 'www.' prefixes.
+ * Parses URL authority before checking bracketed IPv6 syntax so URL paths/queries
+ * cannot spoof internal hostnames.
  */
 export function extractDomainHost(rawUrlOrDomain?: string): string {
   if (!rawUrlOrDomain || !rawUrlOrDomain.trim()) return "";
-  let clean = rawUrlOrDomain.trim().toLowerCase();
+  const trimmed = rawUrlOrDomain.trim().toLowerCase();
 
-  // Filter out internal browser schemes (chrome://, edge://, about:blank, etc.)
-  if (
-    clean.startsWith("chrome://") ||
-    clean.startsWith("chrome-extension://") ||
-    clean.startsWith("edge://") ||
-    clean.startsWith("about:") ||
-    clean.startsWith("file://") ||
-    clean.startsWith("view-source:") ||
-    clean.startsWith("brave://") ||
-    clean.startsWith("vivaldi://")
-  ) {
+  // Reject internal browser schemes and non-web protocols upfront
+  if (OPAQUE_NON_WEB_PREFIXES.some((prefix) => trimmed.startsWith(prefix))) {
     return "";
   }
 
-  // Bracketed IPv6 (e.g., http://[::1]:8080/path or [::1]:8080)
-  const ipv6BracketMatch = clean.match(/\[([0-9a-f:]+)\](?::\d+)?/);
-  if (ipv6BracketMatch) {
-    return ipv6BracketMatch[1];
-  }
-
-  if (clean.includes("://")) {
-    try {
-      clean = new URL(clean).hostname;
-    } catch {
-      clean = clean.split("://")[1] || clean;
+  // Allow bare (or bare bracketed) IPv6 literals without scheme, canonicalizing form
+  if (!trimmed.includes("://")) {
+    const canonicalV6 = canonicalizeIpv6(trimmed);
+    if (canonicalV6) {
+      return canonicalV6;
     }
   }
 
-  // Strip user auth (e.g. user:pass@host)
-  if (clean.includes("@")) {
-    clean = clean.split("@").pop() || clean;
+  let parsed: URL;
+  try {
+    parsed = trimmed.includes("://")
+      ? new URL(trimmed)
+      : new URL(`https://${trimmed}`);
+  } catch {
+    return "";
   }
 
-  // Strip path, query params, hash
-  clean = clean.split("/")[0].split("?")[0].split("#")[0];
+  if (!isWebProtocol(parsed.protocol)) {
+    return "";
+  }
 
-  // Strip port: if IPv4 or standard hostname (e.g. 192.168.1.50:8080 or example.com:3000)
-  clean = clean.split(":")[0];
+  let host = stripTrailingChar(parsed.hostname.toLowerCase(), ".");
+  if (!host) return "";
 
-  // Strip leading www.
-  clean = clean.replace(/^www\./, "");
+  // Accept bracketed notation only when the authority host itself is a valid IPv6 literal
+  if (host.startsWith("[") || host.endsWith("]")) {
+    if (host.startsWith("[") && host.endsWith("]")) {
+      return canonicalizeIpv6(host.slice(1, -1)) || "";
+    }
+    return "";
+  }
 
-  // Strip trailing dots
-  clean = clean.replace(/\.+$/, "");
+  if (!isIpAddress(host) && host.startsWith("www.")) {
+    const { registrableDomain, isTrustedSuffix } = parseRegistrableHost(host);
+    // Preserve "www" when it is itself the registrable tenant label (e.g. www.github.io)
+    if (isTrustedSuffix ? host !== registrableDomain : host.slice(4).includes(".")) {
+      host = host.slice(4);
+    }
+  }
 
-  if (isInternalBrowserHost(clean)) return "";
-  return clean;
+  if (isInternalBrowserHost(host)) return "";
+  return host;
 }
 
-/** Known two-part public suffixes/ccTLDs where base domain requires 3 parts (e.g. example.co.uk) */
-const TWO_PART_CCTLDS = new Set([
-  "co.uk", "org.uk", "me.uk", "ac.uk", "gov.uk", "net.uk", "ltd.uk", "plc.uk",
-  "co.in", "net.in", "org.in", "gen.in", "firm.in", "ind.in", "gov.in", "mil.in", "ac.in", "edu.in",
-  "com.au", "net.au", "org.au", "edu.au", "gov.au",
-  "co.nz", "net.nz", "org.nz", "govt.nz", "ac.nz",
-  "co.za", "net.za", "org.za", "gov.za",
-  "com.br", "net.br", "org.br", "gov.br",
-  "com.mx", "org.mx", "edu.mx", "gob.mx",
-  "com.sg", "net.sg", "org.sg", "gov.sg", "edu.sg",
-  "co.jp", "ne.jp", "or.jp", "ac.jp", "go.jp",
-  "com.tr", "net.tr", "org.tr", "gov.tr", "edu.tr",
-  "com.tw", "net.tw", "org.tw", "gov.tw", "edu.tw",
-  "com.hk", "net.hk", "org.hk", "gov.hk", "edu.hk",
-  "com.ar", "net.ar", "org.ar", "gov.ar",
-  "co.kr", "ne.kr", "re.kr", "go.kr",
-  "com.co", "net.co", "nom.co", "co.il", "org.il"
-]);
+/**
+ * Resolves a hostname's registrable domain using the Mozilla Public Suffix List
+ * (including private multi-tenant suffixes like github.io, vercel.app, qzz.io).
+ */
+function parseRegistrableHost(host: string): {
+  registrableDomain: string | null;
+  isTrustedSuffix: boolean;
+} {
+  if (!host || isIpAddress(host) || host === "localhost") {
+    return { registrableDomain: null, isTrustedSuffix: false };
+  }
+
+  const parsed = parsePublicSuffix(host, { allowPrivateDomains: true });
+  if (parsed.isIp || !parsed.domain) {
+    return { registrableDomain: null, isTrustedSuffix: false };
+  }
+
+  const isTrustedSuffix = Boolean(parsed.isIcann || parsed.isPrivate);
+  return {
+    registrableDomain: isTrustedSuffix ? parsed.domain : null,
+    isTrustedSuffix,
+  };
+}
 
 /**
- * Derives the base root domain for a given hostname.
- * - For IP addresses (e.g. 192.168.1.100) or localhost, returns the exact host itself.
- * - For two-part ccTLDs (e.g. login.example.co.uk), returns 'example.co.uk'.
- * - For standard domains (e.g. login.example.com), returns 'example.com'.
+ * Derives the base root (registrable) domain for a given hostname.
+ * - For IP addresses, localhost, or unknown/internal TLDs without a PSL suffix, returns the exact host itself.
+ * - For multi-tenant private suffixes (e.g. app.alice.github.io), returns 'alice.github.io'.
+ * - For ICANN multi-part ccTLDs (e.g. login.example.co.uk), returns 'example.co.uk'.
  */
 export function getBaseRootDomain(hostname: string): string {
   if (!hostname) return "";
   const host = extractDomainHost(hostname);
   if (!host) return "";
 
-  // IP addresses and localhost have no subdomains; the host itself is the root.
   if (isIpAddress(host) || host === "localhost") {
     return host;
   }
 
-  const parts = host.split(".");
-  if (parts.length <= 2) return host;
-
-  // Check if last two parts form a known multi-part ccTLD
-  const lastTwo = parts.slice(-2).join(".");
-  if (TWO_PART_CCTLDS.has(lastTwo)) {
-    return parts.slice(-3).join(".");
-  }
-
-  return parts.slice(-2).join(".");
+  const { registrableDomain } = parseRegistrableHost(host);
+  return registrableDomain || host;
 }
 
 /**
@@ -589,8 +672,14 @@ export function calculateDomainMatchScore(
     return 0;
   }
 
-  const candidateRoot = getBaseRootDomain(candidateHost);
-  const currentRoot = getBaseRootDomain(currentHost);
+  const candidateSuffix = parseRegistrableHost(candidateHost);
+  const currentSuffix = parseRegistrableHost(currentHost);
+  if (!candidateSuffix.isTrustedSuffix || !currentSuffix.isTrustedSuffix) {
+    return 0;
+  }
+
+  const candidateRoot = candidateSuffix.registrableDomain;
+  const currentRoot = currentSuffix.registrableDomain;
 
   if (!candidateRoot || !currentRoot) return 0;
 

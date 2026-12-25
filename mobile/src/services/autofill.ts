@@ -118,12 +118,33 @@ export async function syncAutofillCredentials(logins: AutofillDataset[], timeout
   }
 }
 
-/** Record user heartbeat activity to keep native autofill cache fresh while active. */
-export async function recordAutofillHeartbeat(): Promise<void> {
-  if (Platform.OS !== "android" || !VaultrAutofillModule) return;
+/** Record user heartbeat activity while unlocked; returns false if native session already expired. */
+export async function recordAutofillHeartbeat(): Promise<boolean> {
+  if (Platform.OS !== "android" || !VaultrAutofillModule) return false;
   try {
-    await VaultrAutofillModule.recordHeartbeat();
+    return Boolean(await VaultrAutofillModule.recordHeartbeat());
+  } catch {
+    return false;
+  }
+}
+
+/** Invalidate active native autofill session on lock without wiping encrypted biometric credentials. */
+export async function lockAutofillSession(): Promise<void> {
+  if (Platform.OS !== "android" || !VaultrAutofillModule?.lockSession) return;
+  try {
+    await VaultrAutofillModule.lockSession();
   } catch {}
+}
+
+/** Copy sensitive value with Android EXTRA_IS_SENSITIVE flag and background AlarmManager auto-clear. */
+export async function copySensitiveClipboardNative(value: string, clearSeconds: number): Promise<boolean> {
+  if (Platform.OS !== "android" || !VaultrAutofillModule?.copySensitiveToClipboard) return false;
+  try {
+    await VaultrAutofillModule.copySensitiveToClipboard(value, clearSeconds);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /** Clear all cached credentials from native store on vault lock or logout. */
@@ -179,8 +200,45 @@ export async function acknowledgePendingPasskeys(ids: string[]): Promise<boolean
   }
 }
 
+/** Fetch logins captured via Android Autofill SaveInfo awaiting vault encryption & cloud sync. */
+export async function getPendingLogins(): Promise<AutofillDataset[]> {
+  if (Platform.OS !== "android" || !VaultrAutofillModule?.getPendingLogins) return [];
+  try {
+    return await VaultrAutofillModule.getPendingLogins();
+  } catch (err) {
+    console.warn("[Autofill] Failed to get pending logins:", err);
+    return [];
+  }
+}
+
+/** Acknowledge that pending logins have been successfully encrypted and saved to the vault. */
+export async function acknowledgePendingLogins(ids: string[]): Promise<boolean> {
+  if (Platform.OS !== "android" || !VaultrAutofillModule?.acknowledgePendingLogins || ids.length === 0) return true;
+  try {
+    return await VaultrAutofillModule.acknowledgePendingLogins(ids);
+  } catch (err) {
+    console.warn("[Autofill] Failed to acknowledge pending logins:", err);
+    return false;
+  }
+}
+
+export interface GeneratedNativePasskey {
+  isPasskey: boolean;
+  passkeyRpId: string;
+  passkeyCredentialId: string;
+  passkeyUserHandle: string;
+  passkeyPrivateKey: string;
+  passkeySignCount: number;
+  passkeyTransports: string[];
+  passkeyCreatedAt: string;
+  username?: string;
+}
+
 /** Generate a FIDO2 P-256 passkey keypair natively on Android. */
-export async function generateNativePasskey(rpId: string, userName: string): Promise<any> {
+export async function generateNativePasskey(
+  rpId: string,
+  userName: string
+): Promise<GeneratedNativePasskey | null> {
   if (Platform.OS !== "android" || !VaultrAutofillModule?.generatePasskey) return null;
   try {
     return await VaultrAutofillModule.generatePasskey(rpId, userName);

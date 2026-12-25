@@ -111,7 +111,7 @@ function FolderExplorerNode({
   const collect = (n: FolderNode) => n.children.forEach(c => { desc.push(c.name); collect(c); });
   collect(node);
   const directCount = liveItems.filter(i => i.folder === node.name).length;
-  const totalCount  = liveItems.filter(i => i.folder && desc.includes(i.folder)).length;
+  const totalCount = liveItems.filter(i => i.folder && desc.includes(i.folder)).length;
 
   const handleRenameConfirm = async (newLabel: string) => {
     const prefix = node.name.includes("/") ? node.name.slice(0, node.name.lastIndexOf("/") + 1) : "";
@@ -138,11 +138,10 @@ function FolderExplorerNode({
           {/* Expand toggle */}
           <button
             onClick={() => onToggle(node.name)}
-            className={`shrink-0 w-4 h-4 flex items-center justify-center rounded transition-colors cursor-pointer ${
-              hasChildren || isCreatingChild
-                ? "text-neutral-600 hover:text-neutral-300"
-                : "opacity-0 pointer-events-none"
-            }`}
+            className={`shrink-0 w-4 h-4 flex items-center justify-center rounded transition-colors cursor-pointer ${hasChildren || isCreatingChild
+              ? "text-neutral-600 hover:text-neutral-300"
+              : "opacity-0 pointer-events-none"
+              }`}
           >
             {isCollapsed ? <ChevronRight className="w-3 h-3" /> : <ChevronDown className="w-3 h-3" />}
           </button>
@@ -294,18 +293,28 @@ export function FolderManager({ open, onClose }: FolderManagerProps) {
     }
   };
 
-  const handleCreateChild = (parent: string, name: string) => {
+  const handleCreateChild = async (parent: string, name: string) => {
     const path = `${parent}/${name}`;
-    addCustomFolder(path);
-    onClose();
-    router.push(`/vault?folder=${encodeURIComponent(path)}`);
+    try {
+      setError("");
+      const createdPath = await addCustomFolder(path);
+      onClose();
+      router.push(`/vault?folder=${encodeURIComponent(createdPath || path)}`);
+    } catch (err: any) {
+      setError(err?.message || "Failed to create folder");
+    }
   };
 
   const handleCreateRoot = async (name: string) => {
-    setCreatingRoot(false);
-    addCustomFolder(name);
-    onClose();
-    router.push(`/vault?folder=${encodeURIComponent(name)}`);
+    try {
+      setError("");
+      const createdPath = await addCustomFolder(name);
+      setCreatingRoot(false);
+      onClose();
+      router.push(`/vault?folder=${encodeURIComponent(createdPath || name)}`);
+    } catch (err: any) {
+      setError(err?.message || "Failed to create folder");
+    }
   };
 
   const handleNavigate = (path: string) => {

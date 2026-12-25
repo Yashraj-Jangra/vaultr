@@ -61,6 +61,12 @@ const EVENT_META: Record<
   "admin.record.updated":       { label: "Admin Record Updated",   severity: "info",    icon: ShieldCheck },
   "admin.record.deleted":       { label: "Admin Record Deleted",   severity: "danger",  icon: XCircle },
   "admin.integrity.fixed":      { label: "Integrity Fixed",        severity: "success", icon: ShieldCheck },
+  "admin.user.disabled":        { label: "User Disabled",          severity: "warning", icon: ShieldAlert },
+  "admin.user.enabled":         { label: "User Enabled",           severity: "success", icon: ShieldCheck },
+  "admin.user.promoted":        { label: "User Promoted",          severity: "warning", icon: ShieldAlert },
+  "admin.user.demoted":         { label: "User Demoted",           severity: "warning", icon: ShieldAlert },
+  "admin.user.sessions_revoked":{ label: "User Sessions Revoked",  severity: "danger",  icon: LogOut },
+  "admin.user.deleted":         { label: "User Deleted",           severity: "danger",  icon: XCircle },
 };
 
 const SEVERITY_STYLES: Record<Severity, { badge: string; dot: string; icon: string }> = {

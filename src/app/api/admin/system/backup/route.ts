@@ -16,47 +16,77 @@ export async function POST(req: NextRequest) {
     }
 
     const parsed = new URL(dbUrl);
-    const dbUser = parsed.username || "vaultr";
-    const dbName = parsed.pathname.slice(1) || "vaultr_db";
+    const pgHost = parsed.hostname;
+    const pgPort = parsed.port || "5432";
+    const pgUser = decodeURIComponent(parsed.username || "vaultr");
+    const pgPassword = decodeURIComponent(parsed.password || "");
+    const pgDatabase = parsed.pathname.slice(1) || "vaultr_db";
+    const sslMode = parsed.searchParams.get("sslmode");
 
     const backupsDir = path.join(process.cwd(), "backups");
-    
-    // Ensure backups directory exists
-    try {
-      await fs.access(backupsDir);
-    } catch {
-      await fs.mkdir(backupsDir, { recursive: true });
-    }
+    await fs.mkdir(backupsDir, { recursive: true });
 
     const timestamp = new Date().toISOString().replace(/[:.]/g, "-");
     const filename = `backup-${timestamp}.sql.gz`;
     const filepath = path.join(backupsDir, filename);
 
     await new Promise((resolve, reject) => {
-      // Spawn pg_dump inside docker
-      const pgDump = spawn("docker", ["exec", "vaultr_postgres", "pg_dump", "-U", dbUser, dbName]);
-      
+      const pgDumpEnv: NodeJS.ProcessEnv = {
+        ...process.env,
+        PGHOST: pgHost,
+        PGPORT: pgPort,
+        PGUSER: pgUser,
+        PGPASSWORD: pgPassword,
+        PGDATABASE: pgDatabase,
+        ...(sslMode ? { PGSSLMODE: sslMode } : {}),
+      };
+      const pgDump = spawn("pg_dump", ["--no-owner", "--no-privileges"], {
+        env: pgDumpEnv,
+      });
+
       const gzip = createGzip();
       const outStream = createWriteStream(filepath);
+      let settled = false;
+      const fail = (err: unknown) => {
+        if (!settled) {
+          settled = true;
+          reject(err);
+        }
+      };
 
       pgDump.stdout.pipe(gzip).pipe(outStream);
 
+      let stderrOutput = "";
       pgDump.stderr.on("data", (data) => {
-        console.error(`pg_dump stderr: ${data}`);
+        stderrOutput += data.toString();
+      });
+
+      pgDump.on("error", (err: NodeJS.ErrnoException) => {
+        if (err.code === "ENOENT") {
+          fail(new Error("pg_dump binary is not installed in the runtime environment."));
+          return;
+        }
+        fail(err);
+      });
+      gzip.on("error", fail);
+      outStream.on("error", fail);
+      outStream.on("finish", () => {
+        if (!settled) {
+          settled = true;
+          resolve(true);
+        }
       });
 
       pgDump.on("close", (code) => {
-        if (code === 0) resolve(true);
-        else reject(new Error(`pg_dump exited with code ${code}`));
+        if (code !== 0) {
+          fail(new Error(stderrOutput.trim() || `pg_dump exited with code ${code}`));
+        }
       });
-
-      pgDump.on("error", reject);
-      outStream.on("error", reject);
-      gzip.on("error", reject);
     });
 
     return NextResponse.json({ success: true, file: filename });
   } catch (error: any) {
+    if (error instanceof Response) return error;
     console.error("Backup failed:", error);
     return NextResponse.json({ error: error.message || "Failed to create backup" }, { status: 500 });
   }
@@ -93,6 +123,7 @@ export async function GET(req: NextRequest) {
 
     return NextResponse.json({ backups });
   } catch (error: any) {
+    if (error instanceof Response) return error;
     console.error("Failed to list backups:", error);
     return NextResponse.json({ error: error.message || "Failed to list backups" }, { status: 500 });
   }

@@ -3,6 +3,8 @@ package com.vaultr.mobile.autofill
 import android.content.Context
 import android.content.SharedPreferences
 import android.util.Log
+import androidx.security.crypto.EncryptedSharedPreferences
+import androidx.security.crypto.MasterKey
 import org.json.JSONArray
 import org.json.JSONObject
 import java.net.URI
@@ -25,12 +27,35 @@ data class AutofillItem(
 
 object AutofillCredentialStore {
     private const val TAG = "VaultrAutofillStore"
-    private const val PREFS_NAME = "vaultr_autofill_secure_cache"
+    private const val LEGACY_PREFS_NAME = "vaultr_autofill_secure_cache"
+    private const val PREFS_NAME = "vaultr_autofill_encrypted_cache"
     private const val KEY_CREDENTIALS = "cached_credentials_json"
     private const val KEY_PENDING_PASSKEYS = "vaultr_pending_passkeys_json"
+    private const val KEY_PENDING_LOGINS = "vaultr_pending_logins_json"
     private const val KEY_UNLOCKED_AT = "vaultr_autofill_unlocked_at"
     private const val KEY_TIMEOUT_MS = "vaultr_autofill_timeout_ms"
     private const val DEFAULT_TIMEOUT_MS = 5 * 60 * 1000L // 5 minutes default
+
+    private val MULTI_TENANT_SUFFIXES = setOf(
+        "github.io",
+        "gitlab.io",
+        "vercel.app",
+        "herokuapp.com",
+        "netlify.app",
+        "pages.dev",
+        "workers.dev",
+        "web.app",
+        "firebaseapp.com",
+        "appspot.com",
+        "blogspot.com",
+        "wordpress.com",
+        "s3.amazonaws.com",
+        "azurewebsites.net",
+        "qzz.io"
+    )
+
+    @Volatile
+    private var cachedEncryptedPrefs: SharedPreferences? = null
 
     // In-memory cache for ultra-fast matching
     @Volatile
@@ -72,6 +97,7 @@ object AutofillCredentialStore {
 
     fun initialize(context: Context) {
         try {
+            wipeLegacyPlaintextPrefs(context)
             val prefs = getPrefs(context)
             lastUnlockedAt = prefs.getLong(KEY_UNLOCKED_AT, 0L)
             autoLockTimeoutMs = prefs.getLong(KEY_TIMEOUT_MS, DEFAULT_TIMEOUT_MS)
@@ -86,8 +112,7 @@ object AutofillCredentialStore {
                 val elapsed = System.currentTimeMillis() - lastUnlockedAt
                 if (elapsed >= autoLockTimeoutMs) {
                     Log.d(TAG, "Auto-lock timeout expired ($elapsed >= $autoLockTimeoutMs ms). Vault is locked.")
-                    cachedItems = emptyList()
-                    lastUnlockedAt = 0L
+                    lockSession(context)
                     return
                 }
             }
@@ -96,7 +121,7 @@ object AutofillCredentialStore {
                 val raw = prefs.getString(KEY_CREDENTIALS, null)
                 if (!raw.isNullOrBlank()) {
                     cachedItems = parseJson(raw)
-                    Log.d(TAG, "Loaded ${cachedItems.size} credentials from local store")
+                    Log.d(TAG, "Loaded ${cachedItems.size} credentials from encrypted store")
                 }
             }
         } catch (e: Exception) {
@@ -139,6 +164,18 @@ object AutofillCredentialStore {
         return false
     }
 
+    /**
+     * Invalidates the active unlocked session on lock or timeout while preserving
+     * encrypted offline credentials for future biometric unlock.
+     */
+    fun lockSession(context: Context) {
+        cachedItems = emptyList()
+        lastUnlockedAt = 0L
+        try {
+            getPrefs(context).edit().remove(KEY_UNLOCKED_AT).apply()
+        } catch (_: Exception) {}
+    }
+
     fun hasStoredCredentials(context: Context): Boolean {
         val prefs = getPrefs(context)
         return !prefs.getString(KEY_CREDENTIALS, null).isNullOrBlank()
@@ -175,7 +212,8 @@ object AutofillCredentialStore {
 
             cachedItems = incomingItems
             lastUnlockedAt = System.currentTimeMillis()
-            autoLockTimeoutMs = if (timeoutMs > 0) timeoutMs else DEFAULT_TIMEOUT_MS
+            // Preserve immediate (0) and never (<0) settings accurately (#39)
+            autoLockTimeoutMs = timeoutMs
 
             val mergedJson = serializeToJson(incomingItems)
             val prefs = getPrefs(context)
@@ -190,13 +228,17 @@ object AutofillCredentialStore {
         }
     }
 
-    fun recordHeartbeat(context: Context) {
-        if (cachedItems.isNotEmpty()) {
-            lastUnlockedAt = System.currentTimeMillis()
-            try {
-                getPrefs(context).edit().putLong(KEY_UNLOCKED_AT, lastUnlockedAt).apply()
-            } catch (_: Exception) {}
+    fun recordHeartbeat(context: Context): Boolean {
+        // Refuse to revive an already expired or locked autofill session (#92)
+        if (isVaultLocked() || cachedItems.isEmpty()) {
+            lockSession(context)
+            return false
         }
+        lastUnlockedAt = System.currentTimeMillis()
+        try {
+            getPrefs(context).edit().putLong(KEY_UNLOCKED_AT, lastUnlockedAt).apply()
+        } catch (_: Exception) {}
+        return true
     }
 
     fun clear(context: Context) {
@@ -224,62 +266,112 @@ object AutofillCredentialStore {
         return cachedItems
     }
 
-    /**
-     * Finds matching credentials by target domain, URL, or native Android package name.
-     */
-    fun findMatches(target: String?): List<AutofillItem> {
-        if (isVaultLocked() || target.isNullOrBlank()) return emptyList()
+    private fun isSafeSubdomainOrParentMatch(a: String, b: String): Boolean {
+        if (a == b) return true
+        val parent = if (a.endsWith(".$b")) b else if (b.endsWith(".$a")) a else return false
+        if (!parent.contains(".") || MULTI_TENANT_SUFFIXES.contains(parent)) {
+            return false
+        }
+        return true
+    }
 
-        val cleanTarget = normalizeDomain(target)
-        val mappedDomain = PACKAGE_DOMAIN_MAP[target.trim().lowercase()]
+    private fun matchItemsAgainstDestination(
+        items: List<AutofillItem>,
+        webDomain: String?,
+        packageName: String?
+    ): List<AutofillItem> {
+        val cleanWeb = webDomain?.takeIf { it.isNotBlank() }?.let { normalizeDomain(it) }
+        val cleanPkg = packageName?.trim()?.lowercase()?.takeIf { it.isNotBlank() }
+        if (cleanWeb == null && cleanPkg == null) return emptyList()
+
+        // Web context uses only verified web domains (no native app/display-name fallback) (#94)
+        val mappedDomain = if (cleanWeb == null && cleanPkg != null) PACKAGE_DOMAIN_MAP[cleanPkg] else null
 
         val matches = mutableListOf<AutofillItem>()
+        for (item in items) {
+            var matched = false
 
-        for (item in cachedItems) {
-            // 1. Direct domain match
-            if (!item.domain.isNullOrBlank()) {
-                val itemDomain = normalizeDomain(item.domain)
-                if (itemDomain == cleanTarget || (mappedDomain != null && itemDomain == mappedDomain)) {
-                    matches.add(item)
-                    continue
+            if (cleanWeb != null) {
+                if (!item.domain.isNullOrBlank() && !item.domain.lowercase().startsWith("androidapp:")) {
+                    val itemDomain = normalizeDomain(item.domain)
+                    if (isSafeSubdomainOrParentMatch(cleanWeb, itemDomain)) {
+                        matched = true
+                    }
                 }
-                // Subdomain or suffix matching (e.g. accounts.google.com <-> google.com)
-                if (cleanTarget.endsWith(".$itemDomain") || itemDomain.endsWith(".$cleanTarget")) {
-                    matches.add(item)
-                    continue
+                if (!matched) {
+                    for (u in item.urls) {
+                        val lowerUrl = u.trim().lowercase()
+                        if (lowerUrl.startsWith("androidapp:") || lowerUrl.startsWith("android:")) continue
+                        val uDomain = normalizeDomain(u)
+                        if (uDomain.isNotBlank() && isSafeSubdomainOrParentMatch(cleanWeb, uDomain)) {
+                            matched = true
+                            break
+                        }
+                    }
+                }
+            } else if (cleanPkg != null) {
+                // Native Android app target: require explicit androidapp:<package> or verified PACKAGE_DOMAIN_MAP
+                if (item.domain?.lowercase()?.startsWith("androidapp:") == true) {
+                    val pkg = item.domain.removePrefix("androidapp:").removePrefix("ANDROIDAPP:").trim()
+                    if (pkg.equals(cleanPkg, ignoreCase = true)) {
+                        matched = true
+                    }
+                }
+                if (!matched && mappedDomain != null) {
+                    if (!item.domain.isNullOrBlank()) {
+                        val itemDomain = normalizeDomain(item.domain)
+                        if (isSafeSubdomainOrParentMatch(mappedDomain, itemDomain)) {
+                            matched = true
+                        }
+                    }
+                    if (!matched) {
+                        for (u in item.urls) {
+                            val uDomain = normalizeDomain(u)
+                            if (uDomain.isNotBlank() && isSafeSubdomainOrParentMatch(mappedDomain, uDomain)) {
+                                matched = true
+                                break
+                            }
+                        }
+                    }
+                }
+                if (!matched) {
+                    for (u in item.urls) {
+                        if (u.lowercase().startsWith("androidapp:")) {
+                            val pkg = u.substringAfter(":").trim()
+                            if (pkg.equals(cleanPkg, ignoreCase = true)) {
+                                matched = true
+                                break
+                            }
+                        }
+                    }
                 }
             }
 
-            // 2. Additional URLs match
-            var urlMatched = false
-            for (u in item.urls) {
-                val uDomain = normalizeDomain(u)
-                if (uDomain == cleanTarget || (mappedDomain != null && uDomain == mappedDomain)) {
-                    matches.add(item)
-                    urlMatched = true
-                    break
-                }
-            }
-            if (urlMatched) continue
-
-            // 3. Fallback: package name in domain field (e.g. androidapp://com.example.app)
-            if (item.domain?.startsWith("androidapp:") == true) {
-                val pkg = item.domain.removePrefix("androidapp:").trim()
-                if (pkg.equals(target, ignoreCase = true)) {
-                    matches.add(item)
-                    continue
-                }
-            }
-
-            // 4. Name fuzzy match for native apps
-            val cleanName = item.name.trim().lowercase().replace(Regex("[^a-z0-9]"), "")
-            val cleanTargetKey = cleanTarget.replace(Regex("[^a-z0-9]"), "")
-            if (cleanName.length >= 3 && cleanTargetKey.contains(cleanName)) {
+            if (matched) {
                 matches.add(item)
             }
         }
-
         return matches.distinctBy { it.id }
+    }
+
+    /**
+     * Finds matching credentials strictly by destination (website domain vs Android package name).
+     * Automatic suggestions never fall back to display-name substring matching (#94).
+     */
+    fun findMatches(webDomain: String?, packageName: String?): List<AutofillItem> {
+        if (isVaultLocked()) return emptyList()
+        return matchItemsAgainstDestination(cachedItems, webDomain, packageName)
+    }
+
+    fun findMatches(target: String?): List<AutofillItem> {
+        if (isVaultLocked() || target.isNullOrBlank()) return emptyList()
+        val trimmed = target.trim()
+        val isLikelyWeb = trimmed.contains("://") || (!trimmed.startsWith("com.") && !trimmed.startsWith("org.") && !trimmed.startsWith("io.") && trimmed.contains("."))
+        return if (isLikelyWeb && !trimmed.startsWith("androidapp:")) {
+            matchItemsAgainstDestination(cachedItems, trimmed, null)
+        } else {
+            matchItemsAgainstDestination(cachedItems, null, trimmed)
+        }
     }
 
     fun normalizeDomain(input: String): String {
@@ -407,54 +499,23 @@ object AutofillCredentialStore {
     }
 
     /**
-     * Searches logins from local secure storage even if vault memory cache is currently locked.
+     * Searches logins from local encrypted storage by verified destination.
      */
+    fun findMatchesInStorage(context: Context, webDomain: String?, packageName: String?): List<AutofillItem> {
+        val items = getStoredItems(context)
+        return matchItemsAgainstDestination(items, webDomain, packageName)
+    }
+
     fun findMatchesInStorage(context: Context, target: String?): List<AutofillItem> {
         if (target.isNullOrBlank()) return emptyList()
+        val trimmed = target.trim()
         val items = getStoredItems(context)
-        val cleanTarget = normalizeDomain(target)
-        val mappedDomain = PACKAGE_DOMAIN_MAP[target.trim().lowercase()]
-
-        val matches = mutableListOf<AutofillItem>()
-        for (item in items) {
-            if (!item.domain.isNullOrBlank()) {
-                val itemDomain = normalizeDomain(item.domain)
-                if (itemDomain == cleanTarget || (mappedDomain != null && itemDomain == mappedDomain)) {
-                    matches.add(item)
-                    continue
-                }
-                if (cleanTarget.endsWith(".$itemDomain") || itemDomain.endsWith(".$cleanTarget")) {
-                    matches.add(item)
-                    continue
-                }
-            }
-
-            var urlMatched = false
-            for (u in item.urls) {
-                val uDomain = normalizeDomain(u)
-                if (uDomain == cleanTarget || (mappedDomain != null && uDomain == mappedDomain)) {
-                    matches.add(item)
-                    urlMatched = true
-                    break
-                }
-            }
-            if (urlMatched) continue
-
-            if (item.domain?.startsWith("androidapp:") == true) {
-                val pkg = item.domain.removePrefix("androidapp:").trim()
-                if (pkg.equals(target, ignoreCase = true)) {
-                    matches.add(item)
-                    continue
-                }
-            }
-
-            val cleanName = item.name.trim().lowercase().replace(Regex("[^a-z0-9]"), "")
-            val cleanTargetKey = cleanTarget.replace(Regex("[^a-z0-9]"), "")
-            if (cleanName.length >= 3 && cleanTargetKey.contains(cleanName)) {
-                matches.add(item)
-            }
+        val isLikelyWeb = trimmed.contains("://") || (!trimmed.startsWith("com.") && !trimmed.startsWith("org.") && !trimmed.startsWith("io.") && trimmed.contains("."))
+        return if (isLikelyWeb && !trimmed.startsWith("androidapp:")) {
+            matchItemsAgainstDestination(items, trimmed, null)
+        } else {
+            matchItemsAgainstDestination(items, null, trimmed)
         }
-        return matches.distinctBy { it.id }
     }
 
     fun findPasskeyByCredentialId(credentialId: String): AutofillItem? {
@@ -576,6 +637,70 @@ object AutofillCredentialStore {
         }
     }
 
+    fun savePendingLogin(item: AutofillItem, context: Context) {
+        try {
+            val prefs = getPrefs(context)
+            val raw = prefs.getString(KEY_PENDING_LOGINS, null)
+            val pending = (if (!raw.isNullOrBlank()) parseJson(raw) else emptyList()).toMutableList()
+            val idx = pending.indexOfFirst {
+                (it.domain ?: "").equals(item.domain ?: "", ignoreCase = true) &&
+                it.username.equals(item.username, ignoreCase = true)
+            }
+            if (idx != -1) {
+                pending[idx] = item
+            } else {
+                pending.add(item)
+            }
+            prefs.edit().putString(KEY_PENDING_LOGINS, serializeToJson(pending)).apply()
+
+            // Also make available in active cache immediately when unlocked
+            if (!isVaultLocked()) {
+                val mutable = cachedItems.toMutableList()
+                val cacheIdx = mutable.indexOfFirst {
+                    (it.domain ?: "").equals(item.domain ?: "", ignoreCase = true) &&
+                    it.username.equals(item.username, ignoreCase = true)
+                }
+                if (cacheIdx != -1) {
+                    mutable[cacheIdx] = mutable[cacheIdx].copy(password = item.password)
+                } else {
+                    mutable.add(item)
+                }
+                cachedItems = mutable
+                prefs.edit().putString(KEY_CREDENTIALS, serializeToJson(mutable)).apply()
+            }
+            Log.d(TAG, "Queued pending login for sync: ${item.username} on ${item.domain}")
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to queue pending login", e)
+        }
+    }
+
+    fun getPendingLogins(context: Context): List<AutofillItem> {
+        return try {
+            val raw = getPrefs(context).getString(KEY_PENDING_LOGINS, null)
+            if (!raw.isNullOrBlank()) parseJson(raw) else emptyList()
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to get pending logins", e)
+            emptyList()
+        }
+    }
+
+    fun acknowledgePendingLogins(ids: List<String>, context: Context) {
+        try {
+            val prefs = getPrefs(context)
+            val raw = prefs.getString(KEY_PENDING_LOGINS, null) ?: return
+            val pending = parseJson(raw).toMutableList()
+            val idSet = ids.toSet()
+            val remaining = pending.filterNot { idSet.contains(it.id) }
+            if (remaining.isEmpty()) {
+                prefs.edit().remove(KEY_PENDING_LOGINS).apply()
+            } else {
+                prefs.edit().putString(KEY_PENDING_LOGINS, serializeToJson(remaining)).apply()
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to acknowledge pending logins", e)
+        }
+    }
+
     private fun serializeToJson(items: List<AutofillItem>): String {
         val array = JSONArray()
         for (item in items) {
@@ -658,7 +783,49 @@ object AutofillCredentialStore {
         return list
     }
 
+    private fun wipeLegacyPlaintextPrefs(context: Context) {
+        try {
+            val appCtx = context.applicationContext
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.N) {
+                appCtx.deleteSharedPreferences(LEGACY_PREFS_NAME)
+            } else {
+                appCtx.getSharedPreferences(LEGACY_PREFS_NAME, Context.MODE_PRIVATE).edit().clear().commit()
+            }
+        } catch (_: Exception) {}
+    }
+
     private fun getPrefs(context: Context): SharedPreferences {
-        return context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        cachedEncryptedPrefs?.let { return it }
+        synchronized(this) {
+            cachedEncryptedPrefs?.let { return it }
+            val appCtx = context.applicationContext
+            return try {
+                val masterKey = MasterKey.Builder(appCtx)
+                    .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
+                    .build()
+                EncryptedSharedPreferences.create(
+                    appCtx,
+                    PREFS_NAME,
+                    masterKey,
+                    EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
+                    EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM
+                ).also { cachedEncryptedPrefs = it }
+            } catch (e: Exception) {
+                Log.w(TAG, "EncryptedSharedPreferences initialization failed, resetting corrupted cache", e)
+                if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.N) {
+                    appCtx.deleteSharedPreferences(PREFS_NAME)
+                }
+                val masterKey = MasterKey.Builder(appCtx)
+                    .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
+                    .build()
+                EncryptedSharedPreferences.create(
+                    appCtx,
+                    PREFS_NAME,
+                    masterKey,
+                    EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
+                    EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM
+                ).also { cachedEncryptedPrefs = it }
+            }
+        }
     }
 }
