@@ -11,7 +11,7 @@
       <data android:scheme="https"/>
     </intent>
   </queries>
-  <application android:name=".MainApplication" android:label="@string/app_name" android:icon="@mipmap/ic_launcher" android:roundIcon="@mipmap/ic_launcher_round" android:allowBackup="true" android:theme="@style/AppTheme" android:supportsRtl="true" android:enableOnBackInvokedCallback="true">
+  <application android:name=".MainApplication" android:label="@string/app_name" android:icon="@mipmap/ic_launcher" android:roundIcon="@mipmap/ic_launcher_round" android:allowBackup="false" android:dataExtractionRules="@xml/data_extraction_rules" android:fullBackupContent="@xml/backup_rules" android:theme="@style/AppTheme" android:supportsRtl="true" android:enableOnBackInvokedCallback="true">
     <meta-data android:name="expo.modules.updates.ENABLED" android:value="false"/>
     <meta-data android:name="expo.modules.updates.ENABLE_BSDIFF_PATCH_SUPPORT" android:value="true"/>
     <meta-data android:name="expo.modules.updates.EXPO_UPDATES_CHECK_ON_LAUNCH" android:value="ALWAYS"/>
@@ -79,21 +79,26 @@
       </intent-filter>
     </service>
 
-    <!-- Vaultr Quick Autofill Search Activity -->
+    <!-- Vaultr Quick Autofill Search Activity (internal PendingIntent only) -->
     <activity
         android:name=".autofill.AutofillSearchActivity"
         android:theme="@style/Theme.Vaultr.BottomSheetDialog"
         android:taskAffinity=""
         android:excludeFromRecents="true"
         android:windowSoftInputMode="adjustResize|stateHidden"
-        android:exported="true" />
+        android:exported="false" />
 
-    <!-- Vaultr Passkey & Credential Manager Authentication Bridge Activity -->
+    <!-- Vaultr Passkey & Credential Manager Authentication Bridge Activity (internal PendingIntent only) -->
     <activity
         android:name=".autofill.PasskeyAuthActivity"
         android:theme="@android:style/Theme.Translucent.NoTitleBar"
         android:taskAffinity=""
         android:excludeFromRecents="true"
-        android:exported="true" />
+        android:exported="false" />
+
+    <!-- Background sensitive clipboard clear receiver -->
+    <receiver
+        android:name=".autofill.ClipboardClearReceiver"
+        android:exported="false" />
   </application>
 </manifest>
