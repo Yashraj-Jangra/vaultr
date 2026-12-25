@@ -87,6 +87,7 @@ export interface AppUser {
   email: string | null;
   displayName: string | null;
   photoURL: string | null;
+  twoFactorEnabled: boolean;
 }
 
 // ─── Hook ─────────────────────────────────────────────────────────────────────
@@ -107,17 +108,19 @@ export const useAuth = () => {
   const [isAdmin,          setIsAdmin]          = useState(false);
   const [isAdminLoading,   setIsAdminLoading]   = useState(true);
   const [isAuthenticating, setIsAuthenticating] = useState(false);
+  const [twoFactorPending, setTwoFactorPending] = useState(false);
   const [error,            setError]            = useState<string | null>(null);
 
   // Map Better Auth session user → AppUser shape with useMemo to prevent infinite loops
   const user: AppUser | null = React.useMemo(() => {
     return session?.user
       ? {
-          id:          session.user.id,
-          uid:         session.user.id,   // alias — keeps old code working
-          email:       session.user.email ?? null,
-          displayName: session.user.name  ?? null,
-          photoURL:    rewriteAvatarUrl(session.user.image),
+          id:               session.user.id,
+          uid:              session.user.id,   // alias — keeps old code working
+          email:            session.user.email ?? null,
+          displayName:      session.user.name  ?? null,
+          photoURL:         rewriteAvatarUrl(session.user.image),
+          twoFactorEnabled: Boolean((session.user as { twoFactorEnabled?: boolean }).twoFactorEnabled),
         }
       : null;
   }, [session?.user]);
@@ -161,9 +164,14 @@ export const useAuth = () => {
   const login = useCallback(async (email: string, pass: string) => {
     setIsAuthenticating(true);
     setError(null);
+    setTwoFactorPending(false);
     try {
       const result = await authClient.signIn.email({ email, password: pass });
-      if (result.error) setError(friendly(result.error));
+      if (result.error) {
+        setError(friendly(result.error));
+      } else if ((result.data as { twoFactorRedirect?: boolean } | null)?.twoFactorRedirect) {
+        setTwoFactorPending(true);
+      }
     } catch (err) {
       setError(friendly(err));
     } finally {
@@ -171,23 +179,72 @@ export const useAuth = () => {
     }
   }, []);
 
+  const verifyTwoFactorCode = useCallback(
+    async (code: string, isBackupCode = false, trustDevice = true): Promise<boolean> => {
+      setIsAuthenticating(true);
+      setError(null);
+      try {
+        const result = isBackupCode
+          ? await authClient.twoFactor.verifyBackupCode({ code: code.trim(), trustDevice })
+          : await authClient.twoFactor.verifyTotp({ code: code.trim(), trustDevice });
+        if (result.error) {
+          setError(friendly(result.error));
+          return false;
+        }
+        setTwoFactorPending(false);
+        return true;
+      } catch (err) {
+        setError(friendly(err));
+        return false;
+      } finally {
+        setIsAuthenticating(false);
+      }
+    },
+    []
+  );
+
+  const cancelTwoFactor = useCallback(() => {
+    setTwoFactorPending(false);
+    setError(null);
+  }, []);
+
   const register = useCallback(
     async (
       email: string,
       pass: string,
       firstName?: string,
-      // eslint-disable-next-line @typescript-eslint/no-unused-vars
-      _username?: string
+      username?: string
     ) => {
       setIsAuthenticating(true);
       setError(null);
       try {
+        const cleanFirst = firstName?.trim() || "";
+        const cleanUser = username?.trim() || "";
+        const displayName = cleanUser || cleanFirst || "";
+
         const result = await authClient.signUp.email({
           email,
           password: pass,
-          name: firstName ?? "",
+          name: displayName,
         });
-        if (result.error) setError(friendly(result.error));
+        if (result.error) {
+          setError(friendly(result.error));
+        } else if (cleanFirst || cleanUser) {
+          // Persist firstName & displayName to userProfiles when session becomes active
+          try {
+            await fetch("/api/vault/profile", {
+              method: "POST",
+              credentials: "include",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                ...(cleanFirst ? { firstName: cleanFirst } : {}),
+                ...(displayName ? { displayName } : {}),
+              }),
+            });
+          } catch {
+            // Ignored if email verification is required before an active session exists
+          }
+        }
       } catch (err) {
         setError(friendly(err));
       } finally {
@@ -251,8 +308,11 @@ export const useAuth = () => {
     isAdminLoading,
     isAuthLoading,
     isAuthenticating,
+    twoFactorPending,
     error,
     login,
+    verifyTwoFactorCode,
+    cancelTwoFactor,
     register,
     googleLogin,
     resetPassword,

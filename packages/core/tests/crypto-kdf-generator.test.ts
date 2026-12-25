@@ -1,0 +1,179 @@
+import { describe, it } from "node:test";
+import assert from "node:assert/strict";
+import {
+  EFF_WORDS,
+  VAULTR_KDF_ITERATIONS_V1,
+  VAULTR_KDF_ITERATIONS_V2,
+  decrypt,
+  decryptBackupEnvelope,
+  decryptBinary,
+  deriveKey,
+  encrypt,
+  encryptBackupEnvelope,
+  encryptBinary,
+  generateKdfSalt,
+  generatePassphrase,
+  generateRandomPassword,
+  resolveKdfParams,
+  rotateVaultCredentials,
+  scorePassword,
+} from "../src/index";
+
+describe("@vaultr/core Password Generator (#52)", () => {
+  it("bundles the full 7,776-word EFF Large Wordlist", () => {
+    assert.equal(EFF_WORDS.length, 7776);
+    assert.equal(new Set(EFF_WORDS).size, 7776);
+    const phrase = generatePassphrase({ wordCount: 5, separator: "-", capitalize: false });
+    assert.equal(phrase.split("-").length, 5);
+  });
+
+  it("preserves all enabled required character classes when minimums exceed length", () => {
+    for (let trial = 0; trial < 20; trial++) {
+      const pw = generateRandomPassword({
+        length: 6,
+        useLower: true,
+        useUpper: true,
+        useDigits: true,
+        useSymbols: true,
+        pronounceable: false,
+        minUpper: 4,
+        minDigits: 4,
+        minSymbols: 4,
+        exclude: "",
+      });
+      assert.equal(pw.length, 6);
+      assert.match(pw, /[A-Z]/);
+      assert.match(pw, /[0-9]/);
+      assert.match(pw, /[^A-Za-z0-9]/);
+    }
+  });
+
+  it("supports pronounceable mode cleanly", () => {
+    const pw = generateRandomPassword({
+      length: 14,
+      useLower: true,
+      useUpper: false,
+      useDigits: false,
+      useSymbols: false,
+      pronounceable: true,
+      minUpper: 0,
+      minDigits: 0,
+      minSymbols: 0,
+      exclude: "aeiou".slice(0, 1),
+    });
+    assert.equal(pw.length, 14);
+    assert.equal(pw.includes("a"), false);
+  });
+
+  it("scores multi-word EFF passphrases conservatively instead of character entropy", () => {
+    const ppScore = scorePassword("abacus-baffle-cactus-dancer");
+    assert.ok(ppScore.entropy >= 48 && ppScore.entropy <= 56, `Unexpected passphrase entropy: ${ppScore.entropy}`);
+    const randomScore = scorePassword("k9#Pq2!mZ8@vL4$xR1");
+    assert.ok(randomScore.entropy > ppScore.entropy);
+  });
+});
+
+describe("@vaultr/core KDF v2 & Portable Backups (#51)", () => {
+  it("resolves v1 defaults safely and honors v2 per-vault parameters", () => {
+    const v1 = resolveKdfParams("user-123");
+    assert.equal(v1.version, 1);
+    assert.equal(v1.iterations, VAULTR_KDF_ITERATIONS_V1);
+    assert.equal(v1.salt, "user-123");
+
+    const salt = generateKdfSalt();
+    const v2 = resolveKdfParams("user-123", { kdfIterations: VAULTR_KDF_ITERATIONS_V2, kdfSalt: salt });
+    assert.equal(v2.version, 2);
+    assert.equal(v2.iterations, VAULTR_KDF_ITERATIONS_V2);
+    assert.equal(v2.salt, salt);
+  });
+
+  it("roundtrips portable v2 encrypted backups and rejects wrong passphrases", async () => {
+    const payload = JSON.stringify({ version: 2, portable: true, items: [{ name: "Example" }] });
+    // Use 12_000 iterations in test for speed while verifying header iteration roundtrip
+    const envelope = await encryptBackupEnvelope("correct-horse-battery", payload, 12_000);
+    assert.equal(new TextDecoder().decode(envelope.subarray(0, 11)), "vaultr-enc2");
+
+    const decrypted = await decryptBackupEnvelope("correct-horse-battery", envelope);
+    assert.equal(decrypted, payload);
+
+    await assert.rejects(() => decryptBackupEnvelope("wrong-passphrase", envelope));
+  });
+
+  it("rotates items and attachments atomically via rotateVaultCredentials (#36)", async () => {
+    const oldKey = await deriveKey("old-master-pw", "user-1", 10_000);
+    const newKey = await deriveKey("new-master-pw", "random-salt", 10_000);
+
+    const items = await Promise.all(
+      [1, 2, 3].map(async (idx) => ({
+        id: `00000000-0000-0000-0000-00000000000${idx}`,
+        encryptedBlob: await encrypt(oldKey, JSON.stringify({ password: `secret-${idx}` })),
+      }))
+    );
+
+    const origBytes = new Uint8Array([10, 20, 30, 40]);
+    const origEncName = await encrypt(oldKey, "secret.pdf");
+    const origCipher = await encryptBinary(oldKey, origBytes);
+
+    const capture: {
+      stagedPayload?: { bytes: Uint8Array; encryptedName: string; mimeType?: string };
+      committed?: {
+        items: Array<{ id: string; encryptedBlob: string }>;
+        stagedAttachmentTokens?: string[];
+        kdfIterations?: number;
+        kdfSalt?: string | null;
+      };
+    } = {};
+
+    const mockApi = {
+      getAllAttachments: async () => [
+        {
+          id: "att-1",
+          vaultItemId: items[0].id,
+          encryptedName: origEncName,
+          mimeType: "application/pdf",
+          sizeBytes: origCipher.byteLength,
+          createdAt: new Date().toISOString(),
+        },
+      ],
+      downloadAttachment: async () => origCipher.slice().buffer,
+      reencryptAttachment: async (_id: string, payload: unknown) => {
+        capture.stagedPayload = payload as { bytes: Uint8Array; encryptedName: string; mimeType?: string };
+        return { stageToken: "signed-stage-token-1" };
+      },
+      reencryptVault: async (payload: {
+        items: Array<{ id: string; encryptedBlob: string }>;
+        stagedAttachmentTokens?: string[];
+        kdfIterations?: number;
+        kdfSalt?: string | null;
+      }) => {
+        capture.committed = payload;
+        return { success: true, count: payload.items.length, attachmentsUpdated: 1 };
+      },
+    };
+
+    const result = await rotateVaultCredentials({
+      oldKey,
+      newKey,
+      items,
+      api: mockApi,
+      kdfIterations: VAULTR_KDF_ITERATIONS_V2,
+      kdfSalt: "random-salt",
+    });
+
+    assert.equal(result.reEncryptedItems.length, 3);
+    assert.equal(result.attachmentsCount, 1);
+    if (!capture.stagedPayload || !capture.committed) {
+      throw new Error("Expected staged attachment and committed vault payload");
+    }
+
+    const verifiedItem = JSON.parse(await decrypt(newKey, capture.committed.items[1].encryptedBlob));
+    assert.equal(verifiedItem.password, "secret-2");
+
+    const verifiedName = await decrypt(newKey, capture.stagedPayload.encryptedName);
+    const verifiedBytes = await decryptBinary(newKey, capture.stagedPayload.bytes);
+    assert.equal(verifiedName, "secret.pdf");
+    assert.deepEqual(Array.from(verifiedBytes), [10, 20, 30, 40]);
+    assert.deepEqual(capture.committed.stagedAttachmentTokens, ["signed-stage-token-1"]);
+    assert.equal(capture.committed.kdfIterations, VAULTR_KDF_ITERATIONS_V2);
+  });
+});

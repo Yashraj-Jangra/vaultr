@@ -13,8 +13,8 @@
 
 import { UAParser } from "ua-parser-js";
 import { db } from "@/db";
-import { session, sessionMeta, user } from "@/db/schema";
-import { eq, and, sql, lt, inArray, or } from "drizzle-orm";
+import { session, sessionMeta, user, userProfiles } from "@/db/schema";
+import { eq, and, sql, lt, ne, inArray, or } from "drizzle-orm";
 import type { NextRequest } from "next/server";
 import { getClientIp } from "@/lib/getClientIp";
 import { VAULTR_SESSION_EXPIRES_IN_MS } from "@vaultr/core";
@@ -147,7 +147,7 @@ export async function trackSession(
   const { deviceName, browser, os } = parseDeviceName(ua);
 
   try {
-    await db
+    const insertedRows = await db
       .insert(sessionMeta)
       .values({
         sessionId:    realSessionId,
@@ -159,12 +159,22 @@ export async function trackSession(
         lastActiveAt: sql`NOW()`,
         createdAt:    sql`NOW()`,
       })
-      .onConflictDoUpdate({
-        target: sessionMeta.sessionId,
-        set: {
+      .onConflictDoNothing({ target: sessionMeta.sessionId })
+      .returning({ sessionId: sessionMeta.sessionId });
+
+    const isBrandNewSession = insertedRows.length > 0;
+
+    if (!isBrandNewSession) {
+      await db
+        .update(sessionMeta)
+        .set({
           lastActiveAt: sql`CASE WHEN ${sessionMeta.lastActiveAt} < NOW() - INTERVAL '5 minutes' THEN NOW() ELSE ${sessionMeta.lastActiveAt} END`,
-        },
-      });
+        })
+        .where(eq(sessionMeta.sessionId, realSessionId));
+    } else {
+      // Trigger new device alert email if user has enabled alerts and hasn't signed in from this device/IP already
+      void notifyNewDeviceIfNeeded({ realSessionId, userId, deviceName, ip });
+    }
 
     // Geo-lookup: fire-and-forget only on first insert (skip if we already have geo)
     if (ip && !isPrivateIp(ip)) {
@@ -186,6 +196,75 @@ export async function trackSession(
     }
   } catch (err) {
     console.error("[sessionMeta] trackSession failed:", err);
+  }
+}
+
+async function notifyNewDeviceIfNeeded(params: {
+  realSessionId: string;
+  userId: string;
+  deviceName: string;
+  ip: string | null;
+}) {
+  try {
+    const [profile] = await db
+      .select({ newDeviceEmailAlert: userProfiles.newDeviceEmailAlert })
+      .from(userProfiles)
+      .where(eq(userProfiles.userId, params.userId))
+      .limit(1);
+
+    if (profile?.newDeviceEmailAlert === false) return;
+
+    const [priorMatch] = await db
+      .select({ sessionId: sessionMeta.sessionId })
+      .from(sessionMeta)
+      .where(
+        and(
+          eq(sessionMeta.userId, params.userId),
+          ne(sessionMeta.sessionId, params.realSessionId),
+          eq(sessionMeta.deviceName, params.deviceName),
+          ...(params.ip ? [eq(sessionMeta.ipAddress, params.ip)] : [])
+        )
+      )
+      .limit(1);
+
+    if (priorMatch) return;
+
+    const [accountUser] = await db
+      .select({ email: user.email })
+      .from(user)
+      .where(eq(user.id, params.userId))
+      .limit(1);
+
+    if (!accountUser?.email) return;
+
+    let locationLabel = params.ip || "Unknown location";
+    if (params.ip && !isPrivateIp(params.ip)) {
+      const geo = await lookupGeo(params.ip);
+      if (geo) {
+        const parts = [geo.city, geo.country].filter(Boolean).join(", ");
+        if (parts) locationLabel = `${parts} (${params.ip})`;
+      }
+    }
+
+    const appUrl = (
+      process.env.NEXT_PUBLIC_APP_URL ||
+      process.env.BETTER_AUTH_URL ||
+      "https://vaultr.app"
+    ).replace(/\/$/, "");
+
+    const { sendTemplatedEmail } = await import("@/lib/emailTemplates");
+    await sendTemplatedEmail({
+      templateKey: "new_device_alert",
+      to: accountUser.email,
+      vars: {
+        DEVICE_NAME: params.deviceName,
+        LOCATION: locationLabel,
+        TIME: new Date().toUTCString(),
+        SECURITY_URL: `${appUrl}/settings/security`,
+      },
+    });
+  } catch (err) {
+    console.warn("[sessionMeta] newDeviceEmailAlert failed:", err);
   }
 }
 

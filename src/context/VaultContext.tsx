@@ -11,6 +11,7 @@ import React, {
 } from "react";
 import { useCrypto, deriveKey } from "@/hooks/useCrypto";
 import { useAuth } from "@/hooks/useAuth";
+import { resolveKdfParams, type KdfParams } from "@vaultr/core";
 import {
   saveVaultSession,
   loadVaultSession,
@@ -47,9 +48,12 @@ export interface VaultContextValue {
   isLoading: boolean;
   unlockError: string;
   searchQuery: string;
+  /** Effective PBKDF2 key derivation parameters for the authenticated user. */
+  kdfParams: KdfParams;
   /** Auto-lock timeout in minutes. 0 = disabled. Default: 15. */
   autoLockMinutes: number;
   unlock: (masterPassword: string) => Promise<void>;
+  applyRotatedKey: (newKey: CryptoKey, nextKdf?: { iterations?: number; salt?: string | null }) => Promise<void>;
   lock: () => void;
   setAutoLockMinutes: (minutes: number) => void;
   saveItem: (item: Omit<VaultItem, "id" | "createdAt" | "lastAccessedAt"> & { encryptedBlob: string }) => Promise<any>;
@@ -145,8 +149,33 @@ export function VaultProvider({ children }: { children: React.ReactNode }) {
   const [searchQuery,    setSearchQuery]    = useState("");
   const [isNewEntryOpen, setIsNewEntryOpen] = useState(false);
   const [autoLockMinutes, setAutoLockMinutesState] = useState(DEFAULT_AUTO_LOCK_MINUTES);
+  const [kdfProfile, setKdfProfile] = useState<{ kdfIterations?: number | null; kdfSalt?: string | null } | null>(null);
 
   const sseRef = useRef<EventSource | null>(null);
+
+  useEffect(() => {
+    if (!user?.id) {
+      setKdfProfile(null);
+      return;
+    }
+    let cancelled = false;
+    fetch("/api/vault/profile", { credentials: "include" })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (!cancelled && data) {
+          setKdfProfile({
+            kdfIterations: data.kdfIterations ?? null,
+            kdfSalt: data.kdfSalt ?? null,
+          });
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [user?.id]);
+
+  const kdfParams = resolveKdfParams(user?.id || "", kdfProfile);
 
   // ── Load auto-lock preference from localStorage (per-user)
   useEffect(() => {
@@ -258,8 +287,7 @@ export function VaultProvider({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     const uid = user?.id;
     const signal = uid ? getVaultAuthSignal(uid) : undefined;
-    const session = uid && signal && !signal.aborted ? loadVaultSession(uid, autoLockMinutes) : null;
-    if (!uid || !signal || !session) {
+    if (!uid || !signal || signal.aborted) {
       setIsRestoring(false);
       return;
     }
@@ -268,10 +296,12 @@ export function VaultProvider({ children }: { children: React.ReactNode }) {
     setIsRestoring(true);
     (async () => {
       try {
-        const key = await deriveKey(session.masterPassword, uid);
-        if (!cancelled && !signal.aborted) setVaultKey({ key, uid, signal });
+        const session = await loadVaultSession(uid, autoLockMinutes);
+        if (session && !cancelled && !signal.aborted) {
+          setVaultKey({ key: session.cryptoKey, uid, signal });
+        }
       } catch {
-        if (!cancelled && !signal.aborted) clearVaultSession(uid);
+        if (!cancelled && !signal.aborted) await clearVaultSession(uid);
       } finally {
         if (!cancelled) setIsRestoring(false);
       }
@@ -297,7 +327,7 @@ export function VaultProvider({ children }: { children: React.ReactNode }) {
     const lockMs = autoLockMinutes * 60 * 1000;
     lockTimerRef.current = setTimeout(() => {
       setVaultKey(null);
-      if (user?.id) clearVaultSession(user.id);
+      if (user?.id) void clearVaultSession(user.id);
       setIsNewEntryOpen(false);
     }, lockMs);
   }, [cryptoKey, user?.id, autoLockMinutes, clearTimers]);
@@ -342,7 +372,23 @@ export function VaultProvider({ children }: { children: React.ReactNode }) {
     const signal = getVaultAuthSignal(user.id);
     if (!signal || signal.aborted) return;
     setUnlockError("");
-    const key = await deriveKey(masterPassword, user.id);
+
+    // Always resolve current server KDF params before deriving so cross-device v2 rotations never use stale params
+    let latestProfile = kdfProfile;
+    try {
+      const profRes = await fetch("/api/vault/profile", { credentials: "include" });
+      if (profRes.ok) {
+        const profData = await profRes.json();
+        latestProfile = {
+          kdfIterations: profData.kdfIterations ?? null,
+          kdfSalt: profData.kdfSalt ?? null,
+        };
+        if (!signal.aborted) setKdfProfile(latestProfile);
+      }
+    } catch { /* use cached kdfProfile if offline */ }
+
+    const effectiveKdf = resolveKdfParams(user.id, latestProfile);
+    const key = await deriveKey(masterPassword, effectiveKdf.salt, effectiveKdf.iterations);
     if (signal.aborted) return;
 
     // Test key validity against available vault items
@@ -362,7 +408,7 @@ export function VaultProvider({ children }: { children: React.ReactNode }) {
     if (testItem) {
       try {
         await decrypt(key, testItem.encryptedBlob);
-      } catch (err) {
+      } catch {
         if (signal.aborted) return;
         const msg = "Incorrect master password.";
         setUnlockError(msg);
@@ -372,12 +418,29 @@ export function VaultProvider({ children }: { children: React.ReactNode }) {
 
     if (signal.aborted) return;
     setVaultKey({ key, uid: user.id, signal });
-    saveVaultSession(user.id, masterPassword);
-  }, [user, items, decrypt]);
+    await saveVaultSession(user.id, key);
+  }, [user, items, decrypt, kdfProfile]);
+
+  const applyRotatedKey = useCallback(async (
+    newKey: CryptoKey,
+    nextKdf?: { iterations?: number; salt?: string | null }
+  ): Promise<void> => {
+    if (!user?.id) return;
+    const signal = getVaultAuthSignal(user.id);
+    if (!signal || signal.aborted) return;
+    if (nextKdf) {
+      setKdfProfile({
+        kdfIterations: nextKdf.iterations ?? null,
+        kdfSalt: nextKdf.salt ?? null,
+      });
+    }
+    setVaultKey({ key: newKey, uid: user.id, signal });
+    await saveVaultSession(user.id, newKey);
+  }, [user?.id]);
 
   const lock = useCallback(() => {
     setVaultKey(null);
-    if (user?.id) clearVaultSession(user.id);
+    if (user?.id) void clearVaultSession(user.id);
     clearTimers();
     setIsNewEntryOpen(false);
   }, [user?.id, clearTimers]);
@@ -651,8 +714,10 @@ export function VaultProvider({ children }: { children: React.ReactNode }) {
       isLoading: effectiveIsLoading,
       unlockError,
       searchQuery,
+      kdfParams,
       autoLockMinutes,
       unlock,
+      applyRotatedKey,
       lock,
       setAutoLockMinutes,
       saveItem,

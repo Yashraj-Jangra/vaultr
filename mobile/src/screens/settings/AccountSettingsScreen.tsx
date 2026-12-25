@@ -16,7 +16,15 @@ import { vaultAlert } from "../../store/alertStore";
 import { SafeAreaView } from "react-native-safe-area-context";
 import { useVaultStore } from "../../store/vaultStore";
 import { colors } from "../../theme/colors";
-import { reEncryptBlobs, deriveKey } from "@vaultr/core";
+import {
+  deriveKey,
+  generateKdfSalt,
+  resolveKdfParams,
+  rotateVaultCredentials,
+  VAULTR_KDF_ITERATIONS_V2,
+  VaultrApiClient,
+} from "@vaultr/core";
+import AsyncStorage from "@react-native-async-storage/async-storage";
 import * as ImagePicker from "expo-image-picker";
 import * as FileSystem from "expo-file-system/legacy";
 import { getAvatarUri } from "../../utils/avatar";
@@ -59,6 +67,8 @@ export function AccountSettingsScreen({ navigation }: any) {
   const [firstName, setFirstName] = useState("");
   const [lastName, setLastName] = useState("");
   const [phone, setPhone] = useState("");
+  const [initialDetails, setInitialDetails] = useState({ firstName: "", lastName: "", phone: "" });
+  const [linkedProviders, setLinkedProviders] = useState<string[]>(accountUser?.providers || []);
   const [storageUsedBytes, setStorageUsedBytes] = useState(0);
   const [storageQuotaBytes, setStorageQuotaBytes] = useState(104857600); // 100 MB default
   const [detailsLoaded, setDetailsLoaded] = useState(false);
@@ -105,9 +115,16 @@ export function AccountSettingsScreen({ navigation }: any) {
           if (res.ok) {
             const data = await res.json();
             if (isMounted) {
-              if (data.firstName) setFirstName(data.firstName);
-              if (data.lastName) setLastName(data.lastName);
-              if (data.phone) setPhone(data.phone);
+              const fn = data.firstName || "";
+              const ln = data.lastName || "";
+              const ph = data.phone || "";
+              setFirstName(fn);
+              setLastName(ln);
+              setPhone(ph);
+              setInitialDetails({ firstName: fn, lastName: ln, phone: ph });
+              if (Array.isArray(data.providers)) {
+                setLinkedProviders(data.providers);
+              }
               if (data.displayName && !displayName) setDisplayName(data.displayName);
               if (data.avatarUrl) {
                 setPhotoURL(data.avatarUrl);
@@ -268,7 +285,11 @@ export function AccountSettingsScreen({ navigation }: any) {
     setSavingDetails(true);
     try {
       if (accountToken && serverUrl) {
-        const res = await fetch(`${serverUrl}/api/vault/profile`, {
+        const cleanUrl = serverUrl.replace(/\/+$/, "");
+        const trimmedFirst = firstName.trim();
+        const trimmedLast = lastName.trim();
+        const trimmedPhone = phone.trim();
+        const res = await fetch(`${cleanUrl}/api/vault/profile`, {
           method: "POST",
           headers: {
             "Content-Type": "application/json",
@@ -276,15 +297,16 @@ export function AccountSettingsScreen({ navigation }: any) {
             Cookie: `better-auth.session_token=${accountToken}`,
           },
           body: JSON.stringify({
-            firstName: firstName.trim(),
-            lastName: lastName.trim(),
-            phone: phone.trim(),
+            firstName: trimmedFirst,
+            lastName: trimmedLast,
+            phone: trimmedPhone,
           }),
         });
         if (!res.ok) {
           const data = await res.json();
           throw new Error(data.error || "Failed to save details");
         }
+        setInitialDetails({ firstName: trimmedFirst, lastName: trimmedLast, phone: trimmedPhone });
       }
       vaultAlert.alert("Success", "Personal details saved successfully.", undefined, { illustration: "user-account_fvqa", glowColor: "rgba(167, 139, 250, 0.12)" });
     } catch (e: any) {
@@ -341,61 +363,57 @@ export function AccountSettingsScreen({ navigation }: any) {
       return;
     }
 
+    if (!accountUser?.id || !cryptoKey || !accountToken || !serverUrl) {
+      vaultAlert.alert("Error", "Vault must be unlocked and online to rotate master password.", undefined, { illustration: "cancel_k4w9", glowColor: "rgba(239, 68, 68, 0.10)" });
+      return;
+    }
+
     setMasterPwLoading(true);
     try {
-      const salt = accountUser?.id || "vaultr_default_salt";
-      const newDerivedKey = await deriveKey(newMasterPw, salt);
+      const currentKdf = resolveKdfParams(accountUser.id, accountUser);
+      const oldKey = await deriveKey(currentMasterPw, currentKdf.salt, currentKdf.iterations);
 
-      // Re-encrypt all items locally (F-13)
-      if (items.length > 0 && cryptoKey) {
-        const reEncrypted = await reEncryptBlobs(
-          items,
-          cryptoKey,
-          newDerivedKey
-        );
+      const nextSalt = generateKdfSalt();
+      const nextIterations = VAULTR_KDF_ITERATIONS_V2;
+      const newDerivedKey = await deriveKey(newMasterPw, nextSalt, nextIterations);
 
-        // Upload re-encrypted blobs to server
-        const { reencryptAllItems } = useVaultStore.getState();
-        await reencryptAllItems(reEncrypted);
+      const cleanUrl = serverUrl.trim().replace(/\/+$/, "");
+      const api = new VaultrApiClient({
+        baseUrl: cleanUrl,
+        getToken: async () => accountToken,
+        getCookies: async () => `better-auth.session_token=${accountToken}`,
+      });
 
-        const updated = items.map((item) => {
-          const matched = reEncrypted.find((r) => r.id === item.id);
-          return matched ? { ...item, encryptedBlob: matched.encryptedBlob } : item;
-        });
+      const { reEncryptedItems } = await rotateVaultCredentials({
+        oldKey,
+        newKey: newDerivedKey,
+        items,
+        api,
+        kdfIterations: nextIterations,
+        kdfSalt: nextSalt,
+      });
 
-        useVaultStore.setState({
-          items: updated,
-          masterPassword: newMasterPw,
-          cryptoKey: newDerivedKey,
-        });
+      const blobMap = new Map(reEncryptedItems.map((r) => [r.id, r.encryptedBlob]));
+      const updated = items.map((item) =>
+        blobMap.has(item.id) ? { ...item, encryptedBlob: blobMap.get(item.id)! } : item
+      );
 
-        // Persist offline cache
-        const { cacheVaultItems } = await import("../../services/sync");
-        await cacheVaultItems(updated, accountUser?.id);
-      } else {
-        useVaultStore.setState({ masterPassword: newMasterPw, cryptoKey: newDerivedKey });
-      }
+      await AsyncStorage.setItem(
+        `vaultr_kdf_${accountUser.id}`,
+        JSON.stringify({ kdfIterations: nextIterations, kdfSalt: nextSalt })
+      ).catch(() => {});
 
-      // Update lastPasswordChangedAt on server profile and store
       const now = new Date().toISOString();
-      try {
-        const { serverUrl, accountToken } = useVaultStore.getState();
-        if (serverUrl && accountToken) {
-          const cleanUrl = serverUrl.replace(/\/+$/, "");
-          await fetch(`${cleanUrl}/api/vault/profile`, {
-            method: "POST",
-            headers: {
-              "Content-Type": "application/json",
-              "Authorization": `Bearer ${accountToken}`,
-              "Cookie": `better-auth.session_token=${accountToken}`,
-            },
-            body: JSON.stringify({ lastPasswordChangedAt: now }),
-          });
-        }
-      } catch (err) {
-        console.warn("[AccountSettings] Failed to update lastPasswordChangedAt on server", err);
-      }
-      useVaultStore.setState({ lastPasswordChangedAt: now });
+      useVaultStore.setState({
+        items: updated,
+        masterPassword: newMasterPw,
+        cryptoKey: newDerivedKey,
+        lastPasswordChangedAt: now,
+      });
+      await updateAccountUser({ kdfIterations: nextIterations, kdfSalt: nextSalt });
+
+      const { cacheVaultItems } = await import("../../services/sync");
+      await cacheVaultItems(updated, accountUser.id);
 
       // Update biometrics storage if enabled (F-14)
       const { updateBiometricPassword } = await import("../../services/biometrics");
@@ -416,7 +434,13 @@ export function AccountSettingsScreen({ navigation }: any) {
     photoURL !== (accountUser?.image || accountUser?.avatarUrl || "");
 
   const isDetailsChanged =
-    firstName.trim().length > 0 || lastName.trim().length > 0 || phone.trim().length > 0;
+    detailsLoaded &&
+    (firstName.trim() !== initialDetails.firstName ||
+      lastName.trim() !== initialDetails.lastName ||
+      phone.trim() !== initialDetails.phone);
+
+  const hasCredentialProvider = linkedProviders.includes("credential");
+  const hasGoogleProvider = linkedProviders.includes("google");
 
   const isMasterPwChanged =
     currentMasterPw.trim().length > 0 && newMasterPw.trim().length > 0;
@@ -668,9 +692,11 @@ export function AccountSettingsScreen({ navigation }: any) {
               <Mail size={16} color="#a1a1aa" />
               <Text style={styles.providerName}>Email / Password</Text>
             </View>
-            <View style={styles.statusBadgeActive}>
-              <CheckCircle2 size={12} color="#34d399" />
-              <Text style={styles.statusBadgeActiveText}>Active</Text>
+            <View style={hasCredentialProvider ? styles.statusBadgeActive : styles.statusBadgeInactive}>
+              <CheckCircle2 size={12} color={hasCredentialProvider ? "#34d399" : "#71717a"} />
+              <Text style={hasCredentialProvider ? styles.statusBadgeActiveText : styles.statusBadgeInactiveText}>
+                {hasCredentialProvider ? "Linked" : "Not linked"}
+              </Text>
             </View>
           </View>
 
@@ -679,9 +705,11 @@ export function AccountSettingsScreen({ navigation }: any) {
               <User size={16} color="#60a5fa" />
               <Text style={styles.providerName}>Google Account</Text>
             </View>
-            <View style={styles.statusBadgeActive}>
-              <CheckCircle2 size={12} color="#34d399" />
-              <Text style={styles.statusBadgeActiveText}>Linked</Text>
+            <View style={hasGoogleProvider ? styles.statusBadgeActive : styles.statusBadgeInactive}>
+              <CheckCircle2 size={12} color={hasGoogleProvider ? "#34d399" : "#71717a"} />
+              <Text style={hasGoogleProvider ? styles.statusBadgeActiveText : styles.statusBadgeInactiveText}>
+                {hasGoogleProvider ? "Linked" : "Not linked"}
+              </Text>
             </View>
           </View>
         </View>
@@ -991,4 +1019,16 @@ const styles = StyleSheet.create({
     paddingVertical: 3,
   },
   statusBadgeActiveText: { fontSize: 10, fontWeight: "600", color: "#34d399" },
+  statusBadgeInactive: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 4,
+    backgroundColor: "rgba(113,113,122,0.12)",
+    borderWidth: 1,
+    borderColor: "rgba(113,113,122,0.25)",
+    borderRadius: 10,
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+  },
+  statusBadgeInactiveText: { fontSize: 10, fontWeight: "600", color: "#a1a1aa" },
 });

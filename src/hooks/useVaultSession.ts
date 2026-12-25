@@ -3,57 +3,192 @@
 /**
  * useVaultSession
  *
- * Persists the vault unlock state across page navigations and refreshes
- * within the same browser tab session (sessionStorage — cleared when tab closes).
+ * Persists a non-extractable WebCrypto AES-GCM CryptoKey across same-tab page navigations
+ * via IndexedDB structured cloning, bound to an ephemeral per-tab session token and
+ * timestamp in sessionStorage (automatically wiped when the browser tab closes).
  *
- * The raw master password is cached in sessionStorage so the key can be
- * silently re-derived on remount without prompting the user again.
- * This is equivalent to the in-session caching used by most password managers.
+ * Neither the plaintext master password nor raw key bytes are ever written to storage.
  */
 
 const SESSION_KEY_PREFIX = "vaultr_session_";
+const IDB_NAME = "vaultr_session_keys";
+const IDB_STORE = "keys";
+const IDB_VERSION = 1;
 
-export interface VaultSession {
-  masterPassword: string;
-  unlockedAt: number; // Unix ms timestamp
+interface StoredSessionMeta {
+  sessionId: string;
+  unlockedAt: number;
 }
 
-function sessionKey(uid: string) {
+export interface VaultSession {
+  cryptoKey: CryptoKey;
+  unlockedAt: number;
+}
+
+function sessionKey(uid: string): string {
   return `${SESSION_KEY_PREFIX}${uid}`;
 }
 
-/** Save the unlock session. */
-export function saveVaultSession(uid: string, masterPassword: string): void {
-  if (typeof window === "undefined") return;
-  const data: VaultSession = {
-    masterPassword,
-    unlockedAt: Date.now(),
-  };
-  sessionStorage.setItem(sessionKey(uid), JSON.stringify(data));
+function idbKey(uid: string, sessionId: string): string {
+  return `${uid}:${sessionId}`;
 }
 
-/** Load and validate the session. Returns null if expired or missing. */
-export function loadVaultSession(
+function openSessionDb(): Promise<IDBDatabase | null> {
+  if (typeof window === "undefined" || typeof window.indexedDB === "undefined") {
+    return Promise.resolve(null);
+  }
+  return new Promise((resolve) => {
+    try {
+      const req = window.indexedDB.open(IDB_NAME, IDB_VERSION);
+      req.onupgradeneeded = () => {
+        const db = req.result;
+        if (!db.objectStoreNames.contains(IDB_STORE)) {
+          db.createObjectStore(IDB_STORE);
+        }
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => resolve(null);
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
+async function idbPutKey(storageKey: string, cryptoKey: CryptoKey): Promise<boolean> {
+  const db = await openSessionDb();
+  if (!db) return false;
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(IDB_STORE, "readwrite");
+      tx.objectStore(IDB_STORE).put(cryptoKey, storageKey);
+      tx.oncomplete = () => {
+        db.close();
+        resolve(true);
+      };
+      tx.onerror = () => {
+        db.close();
+        resolve(false);
+      };
+    } catch {
+      db.close();
+      resolve(false);
+    }
+  });
+}
+
+async function idbGetKey(storageKey: string): Promise<CryptoKey | null> {
+  const db = await openSessionDb();
+  if (!db) return null;
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(IDB_STORE, "readonly");
+      const req = tx.objectStore(IDB_STORE).get(storageKey);
+      req.onsuccess = () => {
+        const val = req.result;
+        resolve(val && typeof val === "object" && "type" in val ? (val as CryptoKey) : null);
+      };
+      req.onerror = () => resolve(null);
+      tx.oncomplete = () => db.close();
+      tx.onabort = () => db.close();
+    } catch {
+      db.close();
+      resolve(null);
+    }
+  });
+}
+
+async function idbDeleteKeysForUser(uid: string): Promise<void> {
+  const db = await openSessionDb();
+  if (!db) return;
+  const prefix = `${uid}:`;
+  await new Promise<void>((resolve) => {
+    try {
+      const tx = db.transaction(IDB_STORE, "readwrite");
+      const store = tx.objectStore(IDB_STORE);
+      const cursorReq = store.openCursor();
+      cursorReq.onsuccess = () => {
+        const cursor = cursorReq.result;
+        if (cursor) {
+          if (typeof cursor.key === "string" && cursor.key.startsWith(prefix)) {
+            cursor.delete();
+          }
+          cursor.continue();
+        }
+      };
+      tx.oncomplete = () => {
+        db.close();
+        resolve();
+      };
+      tx.onerror = () => {
+        db.close();
+        resolve();
+      };
+    } catch {
+      db.close();
+      resolve();
+    }
+  });
+}
+
+/** Persist the non-extractable unlock CryptoKey for the current browser tab session. */
+export async function saveVaultSession(uid: string, cryptoKey: CryptoKey): Promise<void> {
+  if (typeof window === "undefined") return;
+  const sessionId =
+    typeof window.crypto?.randomUUID === "function"
+      ? window.crypto.randomUUID()
+      : `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+
+  await idbDeleteKeysForUser(uid);
+  const saved = await idbPutKey(idbKey(uid, sessionId), cryptoKey);
+  if (!saved) {
+    sessionStorage.removeItem(sessionKey(uid));
+    return;
+  }
+
+  const meta: StoredSessionMeta = {
+    sessionId,
+    unlockedAt: Date.now(),
+  };
+  sessionStorage.setItem(sessionKey(uid), JSON.stringify(meta));
+}
+
+/** Load and validate the session CryptoKey. Returns null if expired, missing, or closed. */
+export async function loadVaultSession(
   uid: string,
   timeoutMinutes: number
-): VaultSession | null {
+): Promise<VaultSession | null> {
   if (typeof window === "undefined") return null;
   try {
     const raw = sessionStorage.getItem(sessionKey(uid));
-    if (!raw) return null;
-    const data: VaultSession = JSON.parse(raw);
+    if (!raw) {
+      void idbDeleteKeysForUser(uid);
+      return null;
+    }
 
-    // If timeout is 0, session never expires (until tab close)
+    const meta = JSON.parse(raw) as Partial<StoredSessionMeta> & { masterPassword?: unknown };
+    if (!meta || typeof meta.sessionId !== "string" || typeof meta.unlockedAt !== "number") {
+      // Purge any legacy plaintext session object immediately
+      await clearVaultSession(uid);
+      return null;
+    }
+
+    // If timeout is 0, session never expires until tab closes
     if (timeoutMinutes > 0) {
-      const ageMs = Date.now() - data.unlockedAt;
+      const ageMs = Date.now() - meta.unlockedAt;
       const maxMs = timeoutMinutes * 60 * 1000;
       if (ageMs > maxMs) {
-        clearVaultSession(uid);
+        await clearVaultSession(uid);
         return null;
       }
     }
 
-    return data;
+    const key = await idbGetKey(idbKey(uid, meta.sessionId));
+    if (!key) {
+      sessionStorage.removeItem(sessionKey(uid));
+      return null;
+    }
+
+    return { cryptoKey: key, unlockedAt: meta.unlockedAt };
   } catch {
     return null;
   }
@@ -69,19 +204,28 @@ export function refreshVaultSession(uid: string, force = false): void {
   try {
     const raw = sessionStorage.getItem(sessionKey(uid));
     if (!raw) return;
-    const data: VaultSession = JSON.parse(raw);
-    data.unlockedAt = now;
-    sessionStorage.setItem(sessionKey(uid), JSON.stringify(data));
+    const meta = JSON.parse(raw) as Partial<StoredSessionMeta>;
+    if (!meta || typeof meta.sessionId !== "string") return;
+    const updated: StoredSessionMeta = {
+      sessionId: meta.sessionId,
+      unlockedAt: now,
+    };
+    sessionStorage.setItem(sessionKey(uid), JSON.stringify(updated));
     lastRefreshTime = now;
   } catch {
     // ignore
   }
 }
 
-/** Remove the session (on lock or sign-out). */
-export function clearVaultSession(uid: string): void {
+/** Remove the session token and wipe all stored CryptoKeys for this user immediately. */
+export async function clearVaultSession(uid: string): Promise<void> {
   if (typeof window === "undefined") return;
-  sessionStorage.removeItem(sessionKey(uid));
+  try {
+    sessionStorage.removeItem(sessionKey(uid));
+  } catch {
+    // ignore
+  }
+  await idbDeleteKeysForUser(uid);
 }
 
 // Async vault work retains its original signal so it cannot restore
@@ -95,7 +239,10 @@ export function getVaultAuthSignal(uid: string): AbortSignal | undefined {
 export function endVaultAuthSession(uid: string): () => void {
   const scope = activeVaultAuth?.uid === uid ? activeVaultAuth : null;
   scope?.controller.abort();
-  try { clearVaultSession(uid); } catch { /* Browser storage may be unavailable. */ }
+  try {
+    if (typeof window !== "undefined") sessionStorage.removeItem(sessionKey(uid));
+    void idbDeleteKeysForUser(uid);
+  } catch { /* Browser storage may be unavailable. */ }
 
   // A failed sign-out allows a fresh unlock without reviving old work.
   return () => {

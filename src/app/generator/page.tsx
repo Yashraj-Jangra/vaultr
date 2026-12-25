@@ -9,7 +9,7 @@ import {
   scorePassword,
   type GeneratorMode, type RandomOptions, type PassphraseOptions,
   type PinOptions, type PatternOptions, type StrengthResult,
-} from "@/lib/generator";
+} from "@vaultr/core";
 import { useAuth } from "@/hooks/useAuth";
 
 // ── Character Styling ─────────────────────────────────────────────────────────

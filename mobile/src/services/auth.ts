@@ -10,6 +10,9 @@ export interface AccountUser {
   name?: string;
   image?: string;
   avatarUrl?: string;
+  kdfIterations?: number;
+  kdfSalt?: string | null;
+  providers?: string[];
 }
 
 export async function saveAccountSession(token: string, user: AccountUser, serverUrl: string): Promise<void> {

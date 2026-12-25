@@ -156,13 +156,13 @@ const LEFT = {
   },
   forgot: {
     badge: "Account recovery",
-    headline: "Forgot your\npassword?",
-    sub: "Enter your email and we'll send a secure reset link. Your encrypted data stays safe.",
+    headline: "Forgot your\naccount password?",
+    sub: "Enter your email for a login reset link. Your zero-knowledge Vault Master Encryption Password stays unchanged.",
     illustration: "/illustrations/forgot-password_nttj.svg",
     formIcon: "/illustrations/forgot-password_nttj.svg",
     bullets: [
       { icon: <Mail className="w-3.5 h-3.5" />, title: "Check your inbox", desc: "Reset link expires in 1 hour" },
-      { icon: <KeyRound className="w-3.5 h-3.5" />, title: "Set new password", desc: "Your vault data is preserved" },
+      { icon: <KeyRound className="w-3.5 h-3.5" />, title: "Account login only", desc: "Existing vault items still require your Master Password" },
     ],
   },
 };
@@ -172,7 +172,19 @@ type Tab = "signin" | "signup";
 type View = "main" | "forgot" | "sent";
 
 export default function AuthPage() {
-  const { user, isAuthLoading, login, register, googleLogin, resetPassword, isAuthenticating, error } = useAuth();
+  const {
+    user,
+    isAuthLoading,
+    login,
+    twoFactorPending,
+    verifyTwoFactorCode,
+    cancelTwoFactor,
+    register,
+    googleLogin,
+    resetPassword,
+    isAuthenticating,
+    error,
+  } = useAuth();
   const { config } = useSiteConfig();
   const router = useRouter();
 
@@ -186,6 +198,11 @@ export default function AuthPage() {
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [showPass, setShowPass] = useState(false);
+
+  // ─ 2FA state
+  const [twoFactorCode, setTwoFactorCode] = useState("");
+  const [useBackupCode, setUseBackupCode] = useState(false);
+  const [trustDevice, setTrustDevice] = useState(true);
 
   // ─ forgot overlay & crossfades
   const [forgotMounted, setForgotMounted] = useState(false);
@@ -242,6 +259,13 @@ export default function AuthPage() {
     e.preventDefault();
     const ok = await resetPassword(email);
     if (ok) setView("sent");
+  };
+
+  const handleVerifyTwoFactor = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!twoFactorCode.trim()) return;
+    const ok = await verifyTwoFactorCode(twoFactorCode, useBackupCode, trustDevice);
+    if (ok) router.replace("/vault");
   };
 
   if (isAuthLoading) {
@@ -427,53 +451,112 @@ export default function AuthPage() {
               <Divider />
 
               {/* Form starts here */}
-              <form onSubmit={handleSubmit} className="space-y-3">
-                {error && <ErrorBanner msg={error} />}
+              {twoFactorPending ? (
+                <form onSubmit={handleVerifyTwoFactor} className="space-y-4">
+                  <div className="rounded-xl border border-neutral-800 bg-neutral-900/40 p-3.5 text-center space-y-1">
+                    <div className="inline-flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-emerald-400">
+                      <Shield className="w-3.5 h-3.5" /> Two-Factor Verification
+                    </div>
+                    <p className="text-[12px] text-neutral-400">
+                      {useBackupCode
+                        ? "Enter one of your saved single-use recovery backup codes."
+                        : "Enter the 6-digit code from your authenticator app."}
+                    </p>
+                  </div>
 
-                {/* ── Morphing New Fields (Grid Expansion) ── */}
-                <div className={`expand-grid ${isSignUp ? 'expand-open' : 'expand-closed'}`}>
-                  <div>
-                    <div className="pb-3 flex gap-3">
-                      <AuthInput type="text" placeholder="First name" value={firstName} onChange={setFirstName} required={isSignUp} disabled={!isSignUp}>
-                        <User className="absolute right-3.5 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-neutral-700 pointer-events-none" />
-                      </AuthInput>
-                      <AuthInput type="text" placeholder="Username" value={username} onChange={setUsername} required={isSignUp} disabled={!isSignUp}>
-                        <User className="absolute right-3.5 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-neutral-700 pointer-events-none" />
-                      </AuthInput>
+                  {error && <ErrorBanner msg={error} />}
+
+                  <AuthInput
+                    type="text"
+                    placeholder={useBackupCode ? "Backup code (e.g. aBcDe-12345)" : "6-digit code"}
+                    value={twoFactorCode}
+                    onChange={setTwoFactorCode}
+                    required
+                    autoFocus
+                  >
+                    <KeyRound className="absolute right-3.5 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-neutral-700 pointer-events-none" />
+                  </AuthInput>
+
+                  <label className="flex items-center gap-2 text-[12px] text-neutral-400 cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      checked={trustDevice}
+                      onChange={(e) => setTrustDevice(e.target.checked)}
+                      className="rounded border-neutral-700 bg-neutral-900"
+                    />
+                    Trust this device for 30 days
+                  </label>
+
+                  <AuthBtn type="submit" loading={isAuthenticating}>
+                    Verify &amp; Sign in <ArrowRight className="w-3.5 h-3.5" />
+                  </AuthBtn>
+
+                  <div className="flex items-center justify-between pt-1">
+                    <button
+                      type="button"
+                      onClick={() => { setUseBackupCode((v) => !v); setTwoFactorCode(""); }}
+                      className="text-[12px] text-neutral-500 hover:text-neutral-300 transition-colors cursor-pointer"
+                    >
+                      {useBackupCode ? "Use authenticator code" : "Use backup code"}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => { setTwoFactorCode(""); cancelTwoFactor(); }}
+                      className="text-[12px] text-neutral-600 hover:text-neutral-300 transition-colors cursor-pointer"
+                    >
+                      ← Back
+                    </button>
+                  </div>
+                </form>
+              ) : (
+                <form onSubmit={handleSubmit} className="space-y-3">
+                  {error && <ErrorBanner msg={error} />}
+
+                  {/* ── Morphing New Fields (Grid Expansion) ── */}
+                  <div className={`expand-grid ${isSignUp ? 'expand-open' : 'expand-closed'}`}>
+                    <div>
+                      <div className="pb-3 flex gap-3">
+                        <AuthInput type="text" placeholder="First name" value={firstName} onChange={setFirstName} required={isSignUp} disabled={!isSignUp}>
+                          <User className="absolute right-3.5 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-neutral-700 pointer-events-none" />
+                        </AuthInput>
+                        <AuthInput type="text" placeholder="Username" value={username} onChange={setUsername} required={isSignUp} disabled={!isSignUp}>
+                          <User className="absolute right-3.5 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-neutral-700 pointer-events-none" />
+                        </AuthInput>
+                      </div>
                     </div>
                   </div>
-                </div>
 
-                {/* Static base fields */}
-                <AuthInput type="email" placeholder="Email address" value={email} onChange={setEmail} required>
-                  <Mail className="absolute right-3.5 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-neutral-700 pointer-events-none" />
-                </AuthInput>
+                  {/* Static base fields */}
+                  <AuthInput type="email" placeholder="Email address" value={email} onChange={setEmail} required>
+                    <Mail className="absolute right-3.5 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-neutral-700 pointer-events-none" />
+                  </AuthInput>
 
-                <AuthInput type={showPass ? "text" : "password"} placeholder={isSignUp ? "Create a strong password" : "Password"} value={password} onChange={setPassword} required>
-                  <button type="button" onClick={() => setShowPass(v => !v)} className="absolute right-3 top-1/2 -translate-y-1/2 text-neutral-700 hover:text-neutral-400 transition-colors cursor-pointer p-0.5" tabIndex={-1}>
-                    {showPass ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
-                  </button>
-                </AuthInput>
+                  <AuthInput type={showPass ? "text" : "password"} placeholder={isSignUp ? "Create a strong password" : "Password"} value={password} onChange={setPassword} required>
+                    <button type="button" onClick={() => setShowPass(v => !v)} className="absolute right-3 top-1/2 -translate-y-1/2 text-neutral-700 hover:text-neutral-400 transition-colors cursor-pointer p-0.5" tabIndex={-1}>
+                      {showPass ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                    </button>
+                  </AuthInput>
 
-                {/* Morphing strength meter */}
-                <div className={`expand-grid ${isSignUp ? 'expand-open' : 'expand-closed'}`}>
-                  <div>
-                    <StrengthMeter pw={password} />
+                  {/* Morphing strength meter */}
+                  <div className={`expand-grid ${isSignUp ? 'expand-open' : 'expand-closed'}`}>
+                    <div>
+                      <StrengthMeter pw={password} />
+                    </div>
                   </div>
-                </div>
 
-                {/* Submit button (text swaps via key to trigger fade) */}
-                <div className="pt-1">
-                  <AuthBtn type="submit" loading={isAuthenticating}>
-                    <span
-                      className="flex items-center gap-2 transition-all duration-300"
-                      style={{ opacity: fading ? 0 : 1, transform: fading ? "translateY(4px)" : "translateY(0)" }}
-                    >
-                      {isSignUp ? "Create account" : "Sign in"} <ArrowRight className="w-3.5 h-3.5" />
-                    </span>
-                  </AuthBtn>
-                </div>
-              </form>
+                  {/* Submit button (text swaps via key to trigger fade) */}
+                  <div className="pt-1">
+                    <AuthBtn type="submit" loading={isAuthenticating}>
+                      <span
+                        className="flex items-center gap-2 transition-all duration-300"
+                        style={{ opacity: fading ? 0 : 1, transform: fading ? "translateY(4px)" : "translateY(0)" }}
+                      >
+                        {isSignUp ? "Create account" : "Sign in"} <ArrowRight className="w-3.5 h-3.5" />
+                      </span>
+                    </AuthBtn>
+                  </div>
+                </form>
+              )}
 
               {/* Morphing Bottom Links */}
               <div className="relative h-6 mt-2">

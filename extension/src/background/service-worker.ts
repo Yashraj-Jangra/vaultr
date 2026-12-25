@@ -8,6 +8,11 @@ import {
   decrypt,
   encrypt,
   deriveKey,
+  generateKdfSalt,
+  resolveKdfParams,
+  rotateVaultCredentials,
+  VAULTR_KDF_ITERATIONS_V1,
+  VAULTR_KDF_ITERATIONS_V2,
   resolveDomain,
   VaultItem,
   DecryptedLoginPayload,
@@ -24,6 +29,11 @@ import {
   extractItemCandidateUrls,
   VAULTR_AAGUID,
 } from "@vaultr/core";
+import {
+  saveExtensionSessionKey,
+  loadExtensionSessionKey,
+  clearExtensionSessionKey,
+} from "./session-store";
 
 const DEFAULT_SERVER_URL = "https://vaultr.cvweb.qzz.io";
 
@@ -45,8 +55,11 @@ function getServerBaseUrl(): string {
 
 interface ServiceWorkerState {
   serverUrl: string;
-  masterPassword: string | null;
+  cryptoKey: CryptoKey | null;
   userId: string | null;
+  kdfIterations: number;
+  kdfSalt: string | null;
+  unlockVerifier: string | null;
   items: VaultItem[];
   decryptedItemsCache: Record<string, any>;
   isUnlocked: boolean;
@@ -55,13 +68,36 @@ interface ServiceWorkerState {
 
 const state: ServiceWorkerState = {
   serverUrl: DEFAULT_SERVER_URL,
-  masterPassword: null,
+  cryptoKey: null,
   userId: null,
+  kdfIterations: VAULTR_KDF_ITERATIONS_V1,
+  kdfSalt: null,
+  unlockVerifier: null,
   items: [],
   decryptedItemsCache: {},
   isUnlocked: false,
   accountInfo: null,
 };
+
+async function verifyMasterPasswordCandidate(candidate: string): Promise<boolean> {
+  if (!state.isUnlocked || !state.userId || !candidate) return false;
+  const salt = state.kdfSalt || state.userId;
+  try {
+    const candidateKey = await deriveKey(candidate, salt, state.kdfIterations);
+    const sampleItem = state.items.find((i) => !!i.encryptedBlob);
+    if (sampleItem) {
+      const raw = await decrypt(candidateKey, sampleItem.encryptedBlob);
+      return Boolean(raw);
+    }
+    if (state.unlockVerifier) {
+      const check = await decrypt(candidateKey, state.unlockVerifier);
+      return check === "vaultr-verified";
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 function isMicrosoftEdge(): boolean {
   if (typeof navigator === "undefined") return false;
@@ -132,13 +168,16 @@ async function touchAutoLock(setting?: string) {
 }
 
 function lockVault() {
-  state.masterPassword = null;
+  state.cryptoKey = null;
   state.userId = null;
+  state.kdfIterations = VAULTR_KDF_ITERATIONS_V1;
+  state.kdfSalt = null;
+  state.unlockVerifier = null;
   state.items = [];
   state.decryptedItemsCache = {};
   state.isUnlocked = false;
   state.accountInfo = null;
-  chrome.storage.session.remove(["vaultr_master_password"]);
+  void clearExtensionSessionKey();
   chrome.storage.local.remove(["autolock_expiry"]);
   chrome.alarms.clear("vaultr_autolock");
   clearAllBadges();
@@ -149,9 +188,9 @@ async function getApiClient(): Promise<VaultrApiClient> {
   return new VaultrApiClient({ baseUrl: normalizeServerUrl(vaultr_server_url || state.serverUrl) });
 }
 
-// Helper to restore session from in-memory session storage if valid
+// Helper to restore session from IndexedDB non-extractable CryptoKey + ephemeral session token
 async function tryRestoreSession(): Promise<boolean> {
-  if (state.isUnlocked && state.masterPassword) {
+  if (state.isUnlocked && state.cryptoKey) {
     const local = await chrome.storage.local.get("autolock_minutes");
     await touchAutoLock(local.autolock_minutes);
     return true;
@@ -163,12 +202,10 @@ async function tryRestoreSession(): Promise<boolean> {
       "autolock_minutes",
       "autolock_expiry",
     ]);
-    const session = await chrome.storage.session.get("vaultr_master_password");
-
+    const restored = await loadExtensionSessionKey();
     const lockSetting = String(local.autolock_minutes ?? "15");
-    const storedPw = session.vaultr_master_password;
 
-    if (!storedPw) return false;
+    if (!restored) return false;
 
     // Check time-based expiration
     if (!isNaN(Number(lockSetting)) && Number(lockSetting) > 0) {
@@ -180,6 +217,8 @@ async function tryRestoreSession(): Promise<boolean> {
 
     const api = await getApiClient();
     let userId = "";
+    let kdfIterations = restored.meta.kdfIterations ?? VAULTR_KDF_ITERATIONS_V1;
+    let kdfSalt = restored.meta.kdfSalt ?? null;
     let isSessionExplicitlyRevoked = false;
 
     const cleanUrl = state.serverUrl.replace(/\/+$/, "");
@@ -189,6 +228,8 @@ async function tryRestoreSession(): Promise<boolean> {
         const data = await meRes.json();
         state.accountInfo = { email: data.email, name: data.name, image: data.image };
         userId = data.id;
+        if (typeof data.kdfIterations === "number") kdfIterations = data.kdfIterations;
+        if (data.kdfSalt !== undefined) kdfSalt = data.kdfSalt;
       } else if (meRes.status === 401 || meRes.status === 403) {
         isSessionExplicitlyRevoked = true;
       }
@@ -196,7 +237,7 @@ async function tryRestoreSession(): Promise<boolean> {
       // Network failure, offline, or transient error - do not treat as explicit session revocation
     }
 
-    if (!userId) {
+    if (!userId || userId !== restored.meta.userId) {
       lockVault();
       // Only wipe persistent PIN credentials if the server explicitly confirmed the session was revoked
       if (isSessionExplicitlyRevoked && typeof chrome !== "undefined" && chrome.storage?.local) {
@@ -210,9 +251,9 @@ async function tryRestoreSession(): Promise<boolean> {
     }
 
     const items = await api.getItems();
-    const key = await deriveKey(storedPw, userId);
+    const key = restored.cryptoKey;
 
-    // Validate master password against latest active item
+    // Validate restored key against latest active item
     const activeItems = items
       .filter((i) => !i.deletedAt && i.encryptedBlob)
       .sort((a, b) => {
@@ -231,8 +272,11 @@ async function tryRestoreSession(): Promise<boolean> {
       }
     }
 
-    state.masterPassword = storedPw;
+    state.cryptoKey = key;
     state.userId = userId;
+    state.kdfIterations = kdfIterations;
+    state.kdfSalt = kdfSalt;
+    state.unlockVerifier = restored.meta.unlockVerifier;
     state.items = items;
     state.isUnlocked = true;
 
@@ -261,9 +305,9 @@ export interface MatchedLogin {
 }
 
 async function decryptAllItems(): Promise<void> {
-  if (!state.isUnlocked || !state.masterPassword || !state.items || state.items.length === 0) return;
+  if (!state.isUnlocked || !state.cryptoKey || !state.items || state.items.length === 0) return;
   try {
-    const key = await deriveKey(state.masterPassword, state.userId || "");
+    const key = state.cryptoKey;
     await Promise.all(
       state.items.map(async (item) => {
         if (!item.encryptedBlob) return;
@@ -286,7 +330,7 @@ async function decryptAllItems(): Promise<void> {
 
 async function getLoginsForDomain(domain?: string): Promise<MatchedLogin[]> {
   await tryRestoreSession();
-  if (!state.isUnlocked || !state.masterPassword || !domain) {
+  if (!state.isUnlocked || !state.cryptoKey || !domain) {
     return [];
   }
 
@@ -304,7 +348,7 @@ async function getLoginsForDomain(domain?: string): Promise<MatchedLogin[]> {
     }
   } catch {}
 
-  const key = await deriveKey(state.masterPassword, state.userId || "");
+  const key = state.cryptoKey;
   const matches: MatchedLogin[] = [];
 
   for (const item of state.items) {
@@ -408,9 +452,9 @@ async function getMatchingLoginsCount(url: string): Promise<number> {
 
     let decrypted = state.decryptedItemsCache[item.id];
     if (!decrypted) {
-      if (!state.masterPassword) continue;
+      if (!state.cryptoKey) continue;
       if (!key) {
-        key = await deriveKey(state.masterPassword, state.userId || "");
+        key = state.cryptoKey;
       }
       try {
         const raw = await decrypt(key, item.encryptedBlob);
@@ -607,8 +651,9 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             return;
           }
 
-          // Fetch account info from the server to get user ID for salt
+          // Fetch account info + KDF parameters from server
           let userId = "";
+          let kdfProfile: { kdfIterations?: number | null; kdfSalt?: string | null } | null = null;
           try {
             const cleanUrl = getServerBaseUrl();
             const accountRes = await globalThis.fetch(`${cleanUrl}/api/me`, {
@@ -618,6 +663,10 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
               const data = await accountRes.json();
               state.accountInfo = { email: data.email, name: data.name, image: data.image };
               userId = data.id;
+              kdfProfile = {
+                kdfIterations: data.kdfIterations ?? null,
+                kdfSalt: data.kdfSalt ?? null,
+              };
             }
           } catch (e) {
             console.error("[Vaultr SW] Fetch account on unlock failed:", e);
@@ -628,8 +677,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             return;
           }
 
-          // Derive encryption key using user.id as salt (matching site exactly)
-          const key = await deriveKey(masterPassword, userId);
+          const kdf = resolveKdfParams(userId, kdfProfile);
+          const key = (await deriveKey(masterPassword, kdf.salt, kdf.iterations)) as CryptoKey;
 
           // Validate master password correctness against the latest active vault item
           const activeItems = items
@@ -660,16 +709,27 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             }
           }
 
-          state.masterPassword = masterPassword;
+          const unlockVerifier = await encrypt(key, "vaultr-verified");
+          state.cryptoKey = key;
           state.userId = userId;
+          state.kdfIterations = kdf.iterations;
+          state.kdfSalt = kdfProfile?.kdfSalt ?? null;
+          state.unlockVerifier = unlockVerifier;
           state.items = items;
           state.isUnlocked = true;
 
           await decryptAllItems();
           updateAllTabBadges();
 
-          // Save password strictly to in-memory session storage (destroyed when browser closes)
-          await chrome.storage.session.set({ vaultr_master_password: masterPassword });
+          await saveExtensionSessionKey(
+            {
+              userId,
+              kdfIterations: kdf.iterations,
+              kdfSalt: state.kdfSalt,
+              unlockVerifier,
+            },
+            key
+          );
 
           const lockRes = await chrome.storage.local.get("autolock_minutes");
           const setting = String(lockRes.autolock_minutes ?? "15");
@@ -704,7 +764,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
         case "CHANGE_MASTER_PASSWORD": {
           await tryRestoreSession();
-          if (!state.isUnlocked || !state.masterPassword || !state.userId) {
+          if (!state.isUnlocked || !state.cryptoKey || !state.userId) {
             sendResponse({ error: "Vault is locked. Unlock first." });
             break;
           }
@@ -725,57 +785,57 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           }
 
           try {
-            // 1. Derive old key and verify it against vault items
-            const oldKey = await deriveKey(oldPassword, state.userId);
-            const itemsWithBlob = state.items.filter((i) => i.encryptedBlob);
-            if (itemsWithBlob.length > 0) {
-              try {
-                const testRaw = await decrypt(oldKey, itemsWithBlob[0].encryptedBlob);
-                if (!testRaw) {
-                  sendResponse({ error: "Current master password is incorrect." });
-                  break;
-                }
-              } catch {
-                sendResponse({ error: "Current master password is incorrect." });
-                break;
-              }
-            } else if (state.masterPassword && state.masterPassword !== oldPassword) {
+            // 1. Verify oldPassword against current KDF params and items / verifier
+            const validOld = await verifyMasterPasswordCandidate(oldPassword);
+            if (!validOld) {
               sendResponse({ error: "Current master password is incorrect." });
               break;
             }
+            const currentSalt = state.kdfSalt || state.userId;
+            const oldKey = await deriveKey(oldPassword, currentSalt, state.kdfIterations);
 
-            // 2. Derive new key
-            const newKey = await deriveKey(newPassword, state.userId);
+            // 2. Derive v2 key (600,000 PBKDF2-SHA256 iterations + fresh random salt)
+            const nextSalt = generateKdfSalt();
+            const nextIterations = VAULTR_KDF_ITERATIONS_V2;
+            const newKey = (await deriveKey(newPassword, nextSalt, nextIterations)) as CryptoKey;
 
-            // 3. Re-encrypt all items (including trash)
-            const reEncrypted: Array<{ id: string; encryptedBlob: string }> = [];
-            for (const item of state.items) {
-              if (!item.encryptedBlob) continue;
-              const plain = await decrypt(oldKey, item.encryptedBlob);
-              const newBlob = await encrypt(newKey, plain);
-              reEncrypted.push({ id: item.id, encryptedBlob: newBlob });
-            }
+            // 3. Rotate all items (chunked <=250), attachments (metadata + S3 blobs), and KDF params atomically
+            const api = await getApiClient();
+            const { reEncryptedItems } = await rotateVaultCredentials({
+              oldKey,
+              newKey,
+              items: state.items,
+              api,
+              kdfIterations: nextIterations,
+              kdfSalt: nextSalt,
+            });
 
-            // 4. Batch-write to server
-            if (reEncrypted.length > 0) {
-              const api = await getApiClient();
-              await api.reencryptItems(reEncrypted);
-            }
-
-            // 5. Update local state and in-memory session
-            for (const r of reEncrypted) {
+            // 4. Update in-memory state and IndexedDB session key (never store newPassword)
+            for (const r of reEncryptedItems) {
               const item = state.items.find((i) => i.id === r.id);
               if (item) item.encryptedBlob = r.encryptedBlob;
             }
-            state.masterPassword = newPassword;
+            const nextVerifier = await encrypt(newKey, "vaultr-verified");
+            state.cryptoKey = newKey;
+            state.kdfIterations = nextIterations;
+            state.kdfSalt = nextSalt;
+            state.unlockVerifier = nextVerifier;
             state.decryptedItemsCache = {};
 
-            await chrome.storage.session.set({ vaultr_master_password: newPassword });
+            await saveExtensionSessionKey(
+              {
+                userId: state.userId,
+                kdfIterations: nextIterations,
+                kdfSalt: nextSalt,
+                unlockVerifier: nextVerifier,
+              },
+              newKey
+            );
 
-            // 6. Refresh decrypted cache with new key
+            // 5. Refresh decrypted cache with new key
             await decryptAllItems();
 
-            // 7. Reset biometric & PIN enrollment if enrolled since old key wrapped old password
+            // 6. Reset biometric & PIN enrollment if enrolled since old key wrapped old password
             if (typeof chrome !== "undefined" && chrome.storage?.local) {
               await chrome.storage.local.remove([
                 "vaultr_biometric_enrolled",
@@ -786,21 +846,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
               ]);
             }
 
-            // 8. Update lastPasswordChangedAt on server profile
-            const now = new Date().toISOString();
-            try {
-              const cleanUrl = state.serverUrl.replace(/\/+$/, "");
-              await globalThis.fetch(`${cleanUrl}/api/vault/profile`, {
-                method: "POST",
-                credentials: "include",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({ lastPasswordChangedAt: now }),
-              });
-            } catch (e) {
-              console.warn("[Vaultr SW] Could not update profile timestamp:", e);
-            }
-
-            sendResponse({ success: true, count: reEncrypted.length });
+            sendResponse({ success: true, count: reEncryptedItems.length });
           } catch (err: any) {
             console.error("[Vaultr SW] CHANGE_MASTER_PASSWORD error:", err);
             sendResponse({ error: err?.message || "Failed to change master password." });
@@ -857,7 +903,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
         case "GET_LOGINS_FOR_DOMAIN": {
           await tryRestoreSession();
-          const vaultLocked = !state.isUnlocked || !state.masterPassword;
+          const vaultLocked = !state.isUnlocked || !state.cryptoKey;
           const matches = vaultLocked ? [] : await getLoginsForDomain(message.domain);
           if (sender.tab?.id) {
             updateTabBadge(sender.tab.id, sender.tab.url || message.domain);
@@ -995,13 +1041,13 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
         case "SAVE_NEW_LOGIN": {
           await tryRestoreSession();
-          if (!state.isUnlocked || !state.masterPassword) {
+          if (!state.isUnlocked || !state.cryptoKey) {
             sendResponse({ error: "Vault is locked" });
             break;
           }
           try {
             const { domain, username, password } = message;
-            const key = await deriveKey(state.masterPassword, state.userId || "");
+            const key = state.cryptoKey;
             const cleanDomain = extractDomainHost(domain) || domain;
             const name = cleanDomain || "Login";
             const payload: DecryptedLoginPayload = {
@@ -1031,7 +1077,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
         case "UPDATE_LOGIN_PASSWORD": {
           await tryRestoreSession();
-          if (!state.isUnlocked || !state.masterPassword) {
+          if (!state.isUnlocked || !state.cryptoKey) {
             sendResponse({ error: "Vault is locked" });
             break;
           }
@@ -1042,7 +1088,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
               sendResponse({ error: "Item not found" });
               break;
             }
-            const key = await deriveKey(state.masterPassword, state.userId || "");
+            const key = state.cryptoKey;
             let existingPayload: DecryptedLoginPayload = state.decryptedItemsCache[itemId];
             if (!existingPayload) {
               const raw = await decrypt(key, target.encryptedBlob);
@@ -1066,7 +1112,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
         case "DECRYPT_ITEM": {
           await tryRestoreSession();
-          if (!state.isUnlocked || !state.masterPassword) {
+          if (!state.isUnlocked || !state.cryptoKey) {
             sendResponse({ error: "Vault is locked" });
             return;
           }
@@ -1087,7 +1133,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           }
 
           try {
-            const key = await deriveKey(state.masterPassword, state.userId || "");
+            const key = state.cryptoKey;
             const raw = await decrypt(key, blobToDecrypt);
             const parsed = JSON.parse(raw);
             if (itemId) state.decryptedItemsCache[itemId] = parsed;
@@ -1100,13 +1146,13 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
         case "SAVE_ITEM": {
           await tryRestoreSession();
-          if (!state.isUnlocked || !state.masterPassword) {
+          if (!state.isUnlocked || !state.cryptoKey) {
             sendResponse({ error: "Vault is locked" });
             return;
           }
 
           try {
-            const key = await deriveKey(state.masterPassword, state.userId || "");
+            const key = state.cryptoKey;
             const encryptedBlob = await encrypt(key, JSON.stringify(message.payload));
             const itemDomain = message.domain || resolveDomain(undefined, message.name, message.payload?.url || message.payload?.urls?.[0]);
 
@@ -1136,14 +1182,14 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
         case "UPDATE_ITEM": {
           await tryRestoreSession();
-          if (!state.isUnlocked || !state.masterPassword) {
+          if (!state.isUnlocked || !state.cryptoKey) {
             sendResponse({ error: "Vault is locked" });
             return;
           }
 
           try {
             const { id, name, folder, tags, template, payload, favorite } = message;
-            const key = await deriveKey(state.masterPassword, state.userId || "");
+            const key = state.cryptoKey;
             const encryptedBlob = await encrypt(key, JSON.stringify(payload));
             const itemDomain = message.domain || resolveDomain(undefined, name, payload?.url || payload?.urls?.[0]);
 
@@ -1202,7 +1248,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
         case "DELETE_ITEM": {
           await tryRestoreSession();
-          if (!state.isUnlocked || !state.masterPassword) {
+          if (!state.isUnlocked || !state.cryptoKey) {
             sendResponse({ error: "Vault is locked" });
             return;
           }
@@ -1231,7 +1277,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
         case "RESTORE_ITEM": {
           await tryRestoreSession();
-          if (!state.isUnlocked || !state.masterPassword) {
+          if (!state.isUnlocked || !state.cryptoKey) {
             sendResponse({ error: "Vault is locked" });
             return;
           }
@@ -1283,14 +1329,14 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
         case "GET_PASSKEYS_FOR_RP": {
           await tryRestoreSession();
-          if (!state.isUnlocked || !state.masterPassword || !state.userId) {
+          if (!state.isUnlocked || !state.cryptoKey || !state.userId) {
             sendResponse({ passkeys: [] });
             return;
           }
 
           const rpId = (message.rpId || "").toLowerCase();
           const allowCredentials = message.allowCredentials || [];
-          const key = await deriveKey(state.masterPassword, state.userId);
+          const key = state.cryptoKey;
           const matched: Array<{ id: string; name: string; username?: string; credentialId?: string }> = [];
 
           for (const item of state.items) {
@@ -1336,7 +1382,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
         case "WEBAUTHN_CREATE": {
           await tryRestoreSession();
-          if (!state.isUnlocked || !state.masterPassword || !state.userId) {
+          if (!state.isUnlocked || !state.cryptoKey || !state.userId) {
             sendResponse({ error: "Vault is locked. Unlock VaultR to save passkeys.", handled: false });
             return;
           }
@@ -1363,7 +1409,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
               origin,
             });
 
-            const key = await deriveKey(state.masterPassword, state.userId);
+            const key = state.cryptoKey;
             const api = await getApiClient();
 
             // Look for existing login item matching this domain/RP and username
@@ -1515,7 +1561,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
         case "WEBAUTHN_GET": {
           await tryRestoreSession();
-          if (!state.isUnlocked || !state.masterPassword || !state.userId) {
+          if (!state.isUnlocked || !state.cryptoKey || !state.userId) {
             sendResponse({ handled: false, error: "Vault is locked." });
             return;
           }
@@ -1528,7 +1574,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           const cleanRp = rpId.toLowerCase();
 
           try {
-            const key = await deriveKey(state.masterPassword, state.userId);
+            const key = state.cryptoKey;
             let matchedItem: VaultItem | null = null;
             let matchedPayload: DecryptedLoginPayload | null = null;
 

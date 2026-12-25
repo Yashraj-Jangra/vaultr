@@ -1212,6 +1212,7 @@ export default function VaultPage() {
   // ── Pull everything from the shared VaultContext ──────────────────────────
   const {
     cryptoKey,
+    kdfParams,
     isLoading,
     items,
     encryptData,
@@ -1437,7 +1438,7 @@ export default function VaultPage() {
     if (!purgeTarget) return;
 
     // Verify master password zero-knowledge check
-    const testKey = await deriveKey(password, user?.id || "");
+    const testKey = await deriveKey(password, kdfParams.salt, kdfParams.iterations);
     const sampleItem = items.find((i) => purgeTarget.ids.includes(i.id)) || items[0];
     if (sampleItem) {
       await decrypt(testKey, sampleItem.encryptedBlob);

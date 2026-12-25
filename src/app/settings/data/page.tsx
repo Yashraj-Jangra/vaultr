@@ -71,6 +71,10 @@ function FieldBox({ children, className = "" }: { children: React.ReactNode; cla
 
 import {
   parseImportFileContent,
+  encryptBackupEnvelope,
+  decryptBackupEnvelope,
+  VAULTR_KDF_ALGORITHM,
+  VAULTR_KDF_ITERATIONS_V2,
   type ParsedImportItem,
   type ConflictMode,
   type DuplicateCheckResult,
@@ -81,7 +85,7 @@ import { ImportPreviewModal } from "@/components/vault/ImportPreviewModal";
 
 export default function DataSettingsPage() {
   const { user } = useAuth();
-  const { items, encryptData, decryptItem, batchAction, fetchItems } = useVault();
+  const { items, kdfParams, encryptData, decryptItem, batchAction, fetchItems } = useVault();
 
   // Export state
   const [exporting, setExporting] = useState(false);
@@ -207,29 +211,49 @@ export default function DataSettingsPage() {
     setExporting(true);
     setExportMsg({ text: "", ok: true });
     try {
-      const exportData = {
-        version: 1, exportedAt: new Date().toISOString(), uid: user.uid,
-        items: items.map(({ id, ...rest }) => rest), // eslint-disable-line @typescript-eslint/no-unused-vars
-      };
-      const jsonStr = JSON.stringify(exportData, null, 2);
       let blob: Blob;
 
       if (useExportPassphrase && exportPassphrase.trim()) {
-        const enc = new TextEncoder();
-        const keyMaterial = await window.crypto.subtle.importKey("raw", enc.encode(exportPassphrase), { name: "PBKDF2" }, false, ["deriveBits", "deriveKey"]);
-        const salt = window.crypto.getRandomValues(new Uint8Array(16));
-        const wrapKey = await window.crypto.subtle.deriveKey(
-          { name: "PBKDF2", salt, iterations: 100000, hash: "SHA-256" },
-          keyMaterial, { name: "AES-GCM", length: 256 }, false, ["encrypt"]
+        const portableItems = await Promise.all(
+          items.map(async (item) => {
+            const payload = await decryptItem(item.encryptedBlob);
+            return {
+              name: item.name,
+              domain: item.domain ?? null,
+              folder: item.folder ?? null,
+              template: item.template ?? "login",
+              favorite: item.favorite ?? false,
+              hasTotp: item.hasTotp ?? false,
+              tags: item.tags ?? [],
+              deletedAt: item.deletedAt ?? null,
+              payload,
+            };
+          })
         );
-        const iv = window.crypto.getRandomValues(new Uint8Array(12));
-        const cipher = await window.crypto.subtle.encrypt({ name: "AES-GCM", iv }, wrapKey, enc.encode(jsonStr));
-        const magic = enc.encode("vaultr-enc");
-        const combined = new Uint8Array(magic.length + salt.length + iv.length + cipher.byteLength);
-        combined.set(magic, 0); combined.set(salt, magic.length); combined.set(iv, magic.length + salt.length); combined.set(new Uint8Array(cipher), magic.length + salt.length + iv.length);
-        blob = new Blob([combined], { type: "application/octet-stream" });
+        const exportData = {
+          version: 2,
+          exportedAt: new Date().toISOString(),
+          portable: true,
+          kdf: {
+            algorithm: VAULTR_KDF_ALGORITHM,
+            iterations: VAULTR_KDF_ITERATIONS_V2,
+          },
+          items: portableItems,
+        };
+        const combined = await encryptBackupEnvelope(
+          exportPassphrase,
+          JSON.stringify(exportData, null, 2),
+          VAULTR_KDF_ITERATIONS_V2
+        );
+        blob = new Blob([combined as unknown as BlobPart], { type: "application/octet-stream" });
       } else {
-        blob = new Blob([jsonStr], { type: "application/json" });
+        const exportData = {
+          version: 1,
+          exportedAt: new Date().toISOString(),
+          uid: user.uid,
+          items: items.map(({ id, ...rest }) => rest), // eslint-disable-line @typescript-eslint/no-unused-vars
+        };
+        blob = new Blob([JSON.stringify(exportData, null, 2)], { type: "application/json" });
       }
 
       const a = document.createElement("a");
@@ -256,49 +280,44 @@ export default function DataSettingsPage() {
 
     try {
       const arrayBuffer = await file.arrayBuffer();
-      const magic = new TextDecoder().decode(new Uint8Array(arrayBuffer, 0, 10));
+      const data = new Uint8Array(arrayBuffer);
+      const magicPrefix = new TextDecoder().decode(data.subarray(0, 10));
       let jsonStr: string;
 
-      if (magic === "vaultr-enc") {
+      if (magicPrefix === "vaultr-enc") {
         if (!importPassphrase.trim()) { setImportMsg({ text: "Passphrase required.", ok: false }); setImporting(false); return; }
-        const enc = new TextEncoder();
-        const magicBytes = enc.encode("vaultr-enc");
-        const data = new Uint8Array(arrayBuffer);
-        const salt = data.slice(magicBytes.length, magicBytes.length + 16);
-        const iv = data.slice(magicBytes.length + 16, magicBytes.length + 28);
-        const cipher = data.slice(magicBytes.length + 28);
-
-        const keyMaterial = await window.crypto.subtle.importKey("raw", enc.encode(importPassphrase), { name: "PBKDF2" }, false, ["deriveKey"]);
-        const wrapKey = await window.crypto.subtle.deriveKey(
-          { name: "PBKDF2", salt, iterations: 100000, hash: "SHA-256" },
-          keyMaterial, { name: "AES-GCM", length: 256 }, false, ["decrypt"]
-        );
-        const plain = await window.crypto.subtle.decrypt({ name: "AES-GCM", iv }, wrapKey, cipher);
-        jsonStr = new TextDecoder().decode(plain);
+        jsonStr = await decryptBackupEnvelope(importPassphrase, data);
       } else {
-        jsonStr = new TextDecoder().decode(arrayBuffer);
+        jsonStr = new TextDecoder().decode(data);
       }
 
       const parsed = JSON.parse(jsonStr);
       if (!Array.isArray(parsed.items)) throw new Error("Invalid export file format.");
 
-      // Batch processing in chunks of 50 to prevent request queue limit crashes
-      const validItems = parsed.items.filter((i: any) => i.encryptedBlob);
+      // Support both portable v2 (`payload` re-encrypted for active vault) and legacy v1 (`encryptedBlob`)
+      const validItems = parsed.items.filter((i: any) => i.payload !== undefined || i.encryptedBlob);
       const CHUNK_SIZE = 50;
       let totalInserted = 0;
 
       for (let i = 0; i < validItems.length; i += CHUNK_SIZE) {
         const chunk = validItems.slice(i, i + CHUNK_SIZE);
-        const payloadItems = chunk.map((item: any) => ({
-          name: item.name,
-          encryptedBlob: item.encryptedBlob,
-          domain: item.domain ?? null,
-          folder: item.folder ?? null,
-          template: item.template ?? "login",
-          tags: item.tags ?? [],
-          favorite: item.favorite ?? false,
-          hasTotp: item.hasTotp ?? false,
-        }));
+        const payloadItems = await Promise.all(
+          chunk.map(async (item: any) => {
+            const encryptedBlob = item.payload !== undefined
+              ? await encryptData(typeof item.payload === "string" ? item.payload : JSON.stringify(item.payload))
+              : item.encryptedBlob;
+            return {
+              name: item.name,
+              encryptedBlob,
+              domain: item.domain ?? null,
+              folder: item.folder ?? null,
+              template: item.template ?? "login",
+              tags: item.tags ?? [],
+              favorite: item.favorite ?? false,
+              hasTotp: item.hasTotp ?? false,
+            };
+          })
+        );
 
         const res = await fetch("/api/vault/items/import", {
           method: "POST",
@@ -570,7 +589,7 @@ export default function DataSettingsPage() {
     try {
       if (items.length > 0) {
         try {
-          const derived = await deriveKey(masterPasswordInput, user.id);
+          const derived = await deriveKey(masterPasswordInput, kdfParams.salt, kdfParams.iterations);
           await decrypt(derived, items[0].encryptedBlob);
         } catch {
           setDeleteMsg({ text: "Incorrect Master Password.", ok: false });

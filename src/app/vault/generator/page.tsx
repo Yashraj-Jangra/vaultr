@@ -31,7 +31,7 @@ import {
   type PinOptions,
   type PatternOptions,
   type StrengthResult,
-} from "@/lib/generator";
+} from "@vaultr/core";
 import { useVault, type Template } from "@/context/VaultContext";
 import { NewEntryDialog, type DecryptedPayload } from "@/components/vault/NewEntryDialog";
 
