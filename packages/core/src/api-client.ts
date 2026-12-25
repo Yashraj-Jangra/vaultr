@@ -4,6 +4,7 @@
  */
 
 import { VaultItem, NewVaultItemPayload, BatchAction } from "./types";
+import { stripTrailingChar } from "./string-utils";
 
 export interface ApiClientOptions {
   baseUrl: string;
@@ -19,7 +20,7 @@ export class VaultrApiClient {
   private fetchImpl: typeof fetch;
 
   constructor(options: ApiClientOptions) {
-    this.baseUrl = options.baseUrl.replace(/\/+$/, "");
+    this.baseUrl = stripTrailingChar(options.baseUrl, "/");
     this.getToken = options.getToken;
     this.getCookies = options.getCookies;
     const fn = options.customFetch || globalThis.fetch;

@@ -77,8 +77,7 @@ class VaultrAccessibilityService : AccessibilityService() {
         }
 
         private fun copyToClipboard(context: Context, label: String, value: String) {
-            val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return
-            clipboard.setPrimaryClip(ClipData.newPlainText(label, value))
+            ClipboardHelper.copySensitive(context, label, value, 30)
         }
     }
 
@@ -206,12 +205,11 @@ class VaultrAccessibilityService : AccessibilityService() {
 
         val target = domain ?: pkg
         AutofillCredentialStore.initialize(applicationContext)
-        val hasStored = AutofillCredentialStore.hasStoredCredentials(applicationContext)
-        if (!hasStored) return
-
-        val matches = AutofillCredentialStore.findMatches(target).ifEmpty {
-            AutofillCredentialStore.findMatchesInStorage(applicationContext, target)
+        if (AutofillCredentialStore.isVaultLocked()) {
+            hideSuggestionOverlay()
+            return
         }
+        val matches = AutofillCredentialStore.findMatches(domain, pkg)
         val match = matches.firstOrNull()
 
         showSuggestionOverlay(pkg, domain, match)

@@ -167,7 +167,11 @@ class VaultrAutofillModule(private val reactContext: ReactApplicationContext) :
     @ReactMethod
     fun syncCredentials(jsonString: String, timeoutMinutes: Double, promise: Promise) {
         try {
-            val timeoutMs = if (timeoutMinutes > 0) (timeoutMinutes * 60 * 1000).toLong() else 5 * 60 * 1000L
+            val timeoutMs = when {
+                timeoutMinutes < 0.0 -> -1L
+                timeoutMinutes == 0.0 -> 0L
+                else -> (timeoutMinutes * 60 * 1000).toLong()
+            }
             AutofillCredentialStore.syncCredentials(reactContext, jsonString, timeoutMs)
             val count = AutofillCredentialStore.getCount()
             val intent = Intent(ACTION_AUTOFILL_UNLOCKED).apply {
@@ -183,10 +187,34 @@ class VaultrAutofillModule(private val reactContext: ReactApplicationContext) :
     @ReactMethod
     fun recordHeartbeat(promise: Promise) {
         try {
-            AutofillCredentialStore.recordHeartbeat(reactContext)
+            val renewed = AutofillCredentialStore.recordHeartbeat(reactContext)
+            promise.resolve(renewed)
+        } catch (_: Exception) {
+            promise.resolve(false)
+        }
+    }
+
+    @ReactMethod
+    fun lockSession(promise: Promise) {
+        try {
+            AutofillCredentialStore.lockSession(reactContext)
+            val intent = Intent(ACTION_AUTOFILL_UNLOCKED).apply {
+                setPackage(reactContext.packageName)
+            }
+            reactContext.sendBroadcast(intent)
             promise.resolve(true)
         } catch (e: Exception) {
-            promise.resolve(false)
+            promise.reject("LOCK_ERROR", e.message, e)
+        }
+    }
+
+    @ReactMethod
+    fun copySensitiveToClipboard(value: String, clearAfterSeconds: Int, promise: Promise) {
+        try {
+            ClipboardHelper.copySensitive(reactContext, "VaultR", value, clearAfterSeconds)
+            promise.resolve(true)
+        } catch (e: Exception) {
+            promise.reject("CLIPBOARD_ERROR", e.message, e)
         }
     }
 
@@ -266,6 +294,42 @@ class VaultrAutofillModule(private val reactContext: ReactApplicationContext) :
             promise.resolve(true)
         } catch (e: Exception) {
             promise.reject("ACK_PENDING_PASSKEYS_ERROR", e.message, e)
+        }
+    }
+
+    @ReactMethod
+    fun getPendingLogins(promise: Promise) {
+        try {
+            val pending = AutofillCredentialStore.getPendingLogins(reactContext)
+            val array = Arguments.createArray()
+            for (item in pending) {
+                val map = Arguments.createMap().apply {
+                    putString("id", item.id)
+                    putString("name", item.name)
+                    putString("domain", item.domain ?: "")
+                    putString("username", item.username)
+                    putString("password", item.password)
+                }
+                array.pushMap(map)
+            }
+            promise.resolve(array)
+        } catch (e: Exception) {
+            promise.reject("PENDING_LOGINS_ERROR", e.message, e)
+        }
+    }
+
+    @ReactMethod
+    fun acknowledgePendingLogins(ids: ReadableArray, promise: Promise) {
+        try {
+            val idList = mutableListOf<String>()
+            for (i in 0 until ids.size()) {
+                val id = ids.getString(i)
+                if (!id.isNullOrBlank()) idList.add(id)
+            }
+            AutofillCredentialStore.acknowledgePendingLogins(idList, reactContext)
+            promise.resolve(true)
+        } catch (e: Exception) {
+            promise.reject("ACK_PENDING_LOGINS_ERROR", e.message, e)
         }
     }
 

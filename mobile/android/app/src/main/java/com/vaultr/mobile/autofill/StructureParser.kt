@@ -24,6 +24,13 @@ data class AutofillFieldInfo(
     val resourceId: String?
 )
 
+data class SavedCredentials(
+    val webDomain: String?,
+    val packageName: String?,
+    val username: String?,
+    val password: String?
+)
+
 object StructureParser {
     private const val TAG = "VaultrStructureParser"
 
@@ -119,6 +126,64 @@ object StructureParser {
             currentFocusedId = currentFocusedId,
             fields = fields,
             hasCredentialsForm = hasCredentialsForm
+        )
+    }
+
+    /** Extracts user-entered username/password values from an AssistStructure during Autofill SaveRequest. */
+    fun parseForSave(structure: AssistStructure): SavedCredentials {
+        var detectedDomain: String? = null
+        var packageName: String? = structure.activityComponent?.packageName
+        var username: String? = null
+        var password: String? = null
+
+        val nodeCount = structure.windowNodeCount
+        for (i in 0 until nodeCount) {
+            val windowNode = structure.getWindowNodeAt(i)
+            traverseNode(windowNode.rootViewNode) { node ->
+                val nodeDomain = node.webDomain
+                if (!nodeDomain.isNullOrBlank() && detectedDomain == null) {
+                    detectedDomain = nodeDomain
+                }
+
+                if (node.htmlInfo != null && detectedDomain == null) {
+                    val tag = node.htmlInfo?.tag
+                    if (tag.equals("form", ignoreCase = true) || tag.equals("input", ignoreCase = true)) {
+                        node.htmlInfo?.attributes?.forEach { attr ->
+                            if (attr.first.equals("action", ignoreCase = true) || attr.first.equals("origin", ignoreCase = true)) {
+                                val d = AutofillCredentialStore.normalizeDomain(attr.second)
+                                if (d.isNotEmpty() && !d.startsWith("/")) {
+                                    detectedDomain = d
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (isExcludedField(node)) return@traverseNode
+
+                val isEditable = (node.className?.contains("EditText", ignoreCase = true) == true) ||
+                    (node.autofillType == View.AUTOFILL_TYPE_TEXT) ||
+                    (node.htmlInfo?.tag.equals("input", ignoreCase = true))
+
+                if (!isEditable) return@traverseNode
+
+                val value = node.autofillValue?.let { if (it.isText) it.textValue?.toString() else null }
+                    ?: node.text?.toString()
+                if (value.isNullOrBlank()) return@traverseNode
+
+                if (isPasswordField(node)) {
+                    if (password == null) password = value
+                } else if (isUsernameField(node)) {
+                    if (username == null) username = value.trim()
+                }
+            }
+        }
+
+        return SavedCredentials(
+            webDomain = detectedDomain,
+            packageName = packageName,
+            username = username,
+            password = password
         )
     }
 

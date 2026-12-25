@@ -8,6 +8,8 @@
  *  - Platform Authenticator biometric re-unlock (Windows Hello / Touch ID)
  */
 
+import { stripTrailingChar } from "./string-utils";
+
 // ─── Base64URL Encoding / Decoding ───────────────────────────────────────────
 
 export function toBase64Url(buffer: ArrayBuffer | Uint8Array): string {
@@ -19,7 +21,7 @@ export function toBase64Url(buffer: ArrayBuffer | Uint8Array): string {
   const base64 = typeof btoa !== "undefined"
     ? btoa(binary)
     : (typeof (globalThis as any).Buffer !== "undefined" ? (globalThis as any).Buffer.from(binary, "binary").toString("base64") : "");
-  return base64.replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+  return stripTrailingChar(base64.replace(/\+/g, "-").replace(/\//g, "_"), "=");
 }
 
 export function fromBase64Url(str: string): Uint8Array {
