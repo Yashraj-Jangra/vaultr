@@ -30,13 +30,14 @@ interface WindowBucket {
 
 const store = new Map<string, WindowBucket>();
 
-// Periodic garbage collection to prevent memory leaks from inactive keys
+// Cap in-memory bucket cardinality and run periodic GC to prevent memory-exhaustion DoS
 const CLEANUP_INTERVAL_MS = 60_000;
+const MAX_BUCKETS = 10_000;
 let lastCleanup = Date.now();
 
-function cleanupExpired() {
+function cleanupExpired(force = false) {
   const now = Date.now();
-  if (now - lastCleanup < CLEANUP_INTERVAL_MS) return;
+  if (!force && now - lastCleanup < CLEANUP_INTERVAL_MS) return;
   lastCleanup = now;
 
   for (const [key, bucket] of store.entries()) {
@@ -46,21 +47,41 @@ function cleanupExpired() {
   }
 }
 
+function isValidIpToken(value: string | undefined | null): value is string {
+  if (!value) return false;
+  const trimmed = value.trim();
+  if (trimmed.length === 0 || trimmed.length > 64) return false;
+  return /^[0-9a-fA-F:.]+$/.test(trimmed);
+}
+
 /**
- * Extracts the best candidate client IP address from request headers.
+ * Extracts the client IP address from trusted reverse-proxy headers before falling back
+ * to the rightmost forwarded hop, avoiding trivial leftmost `X-Forwarded-For` spoofing.
  */
 export function getClientIp(req: NextRequest | Headers): string {
   const headers = req instanceof Headers ? req : req.headers;
+  const directProxyCandidates = [
+    headers.get("cf-connecting-ip"),
+    headers.get("x-real-ip"),
+    headers.get("x-vercel-forwarded-for")?.split(",").pop(),
+  ];
+
+  for (const candidate of directProxyCandidates) {
+    if (isValidIpToken(candidate)) {
+      return candidate.trim();
+    }
+  }
+
   const forwarded = headers.get("x-forwarded-for");
   if (forwarded) {
-    const firstIp = forwarded.split(",")[0]?.trim();
-    if (firstIp) return firstIp;
+    const hops = forwarded.split(",").map((s) => s.trim()).filter(Boolean);
+    const rightmost = hops[hops.length - 1];
+    if (isValidIpToken(rightmost)) {
+      return rightmost;
+    }
   }
-  return (
-    headers.get("cf-connecting-ip") ||
-    headers.get("x-real-ip") ||
-    "127.0.0.1"
-  );
+
+  return "127.0.0.1";
 }
 
 /**
@@ -74,7 +95,20 @@ export function rateLimit(key: string, options: RateLimitOptions): RateLimitResu
 
   let bucket = store.get(key);
   if (!bucket) {
+    if (store.size >= MAX_BUCKETS) {
+      cleanupExpired(true);
+      if (store.size >= MAX_BUCKETS) {
+        const oldestKey = store.keys().next().value;
+        if (oldestKey !== undefined) {
+          store.delete(oldestKey);
+        }
+      }
+    }
     bucket = { timestamps: [], expiresAt: now + options.windowMs };
+    store.set(key, bucket);
+  } else {
+    // Refresh insertion order for LRU behavior
+    store.delete(key);
     store.set(key, bucket);
   }
 
