@@ -20,6 +20,13 @@ describe("domain host extraction (CR-6 & URL canonicalization)", () => {
     assert.equal(extractDomainHost("https://[::1]:8080/api"), "::1");
     assert.equal(extractDomainHost("[2001:db8::1]:443/path"), "2001:db8::1");
     assert.equal(extractDomainHost("::1"), "::1");
+    assert.equal(extractDomainHost("2001:DB8:0:0:0:0:0:1"), "2001:db8::1");
+    assert.equal(calculateDomainMatchScore("2001:DB8:0:0:0:0:0:1", "https://[2001:db8::1]/"), 3);
+
+    // Non-IPv6 hex-only host:port inputs must still normalize through URL parsing
+    assert.equal(extractDomainHost("db:5432"), "db");
+    assert.equal(extractDomainHost("cafe:8080/admin"), "cafe");
+    assert.equal(calculateDomainMatchScore("db:5432", "https://db/login"), 3);
 
     // CR-6 regression: bracketed hex tokens inside path/query must not become hostname
     assert.equal(extractDomainHost("https://evil.example/[db]/login"), "evil.example");
@@ -49,6 +56,9 @@ describe("domain host extraction (CR-6 & URL canonicalization)", () => {
   it("recognizes IPv4 and IPv6 addresses accurately", () => {
     assert.equal(isIpAddress("127.0.0.1"), true);
     assert.equal(isIpAddress("[::1]"), true);
+    assert.equal(isIpAddress("2001:DB8::1"), true);
+    assert.equal(isIpAddress("db:5432"), false);
+    assert.equal(isIpAddress("cafe:8080"), false);
     assert.equal(isIpAddress("example.com"), false);
   });
 });
@@ -74,6 +84,11 @@ describe("domain suffix boundaries and match scoring (CR-4)", () => {
     // Subdomains belonging to the SAME tenant still match
     assert.equal(calculateDomainMatchScore("https://alice.github.io", "https://app.alice.github.io", true), 2);
     assert.equal(calculateDomainMatchScore("https://api.alice.github.io", "https://app.alice.github.io", true), 1);
+
+    // Preserve 'www' when it is itself a private-suffix tenant label (e.g. www.github.io)
+    assert.equal(extractDomainHost("https://www.github.io"), "www.github.io");
+    assert.equal(calculateDomainMatchScore("https://www.github.io", "https://app.www.github.io", true), 2);
+    assert.equal(calculateDomainMatchScore("https://www.github.io", "https://bob.github.io", true), 0);
   });
 
   it("requires exact host matching for internal/unknown TLDs, IPs, localhost, and suffix-only hosts", () => {

@@ -32,6 +32,29 @@ describe("RFC 6238 TOTP & Base32 helpers", () => {
   });
 });
 
+function derEcdsaToP1363(der: Uint8Array, partLength = 32): Uint8Array {
+  assert.equal(der[0], 0x30, "Expected ASN.1 SEQUENCE");
+  let offset = 2;
+  const readInt = (): Uint8Array => {
+    assert.equal(der[offset++], 0x02, "Expected ASN.1 INTEGER");
+    const len = der[offset++];
+    const slice = der.slice(offset, offset + len);
+    offset += len;
+    const trimmed = slice.length > partLength && slice[0] === 0 ? slice.slice(1) : slice;
+    assert.ok(trimmed.length <= partLength);
+    const out = new Uint8Array(partLength);
+    out.set(trimmed, partLength - trimmed.length);
+    return out;
+  };
+  const r = readInt();
+  const s = readInt();
+  assert.equal(offset, der.length, "Expected no trailing DER bytes");
+  const sig = new Uint8Array(partLength * 2);
+  sig.set(r, 0);
+  sig.set(s, partLength);
+  return sig;
+}
+
 describe("string-utils, ApiClient & WebAuthn ReDoS/Base64URL guarantees", () => {
   it("strips trailing characters in linear time without ReDoS", () => {
     const start = performance.now();
@@ -78,5 +101,32 @@ describe("string-utils, ApiClient & WebAuthn ReDoS/Base64URL guarantees", () => 
     const parsedClientData = JSON.parse(assertion.clientDataJSON);
     assert.equal(parsedClientData.origin, "https://example.com");
     assert.equal(parsedClientData.type, "webauthn.get");
+
+    const spkiBuf = created.publicKeySpki.buffer.slice(
+      created.publicKeySpki.byteOffset,
+      created.publicKeySpki.byteOffset + created.publicKeySpki.byteLength
+    ) as ArrayBuffer;
+    const verifyKey = await crypto.subtle.importKey(
+      "spki",
+      spkiBuf,
+      { name: "ECDSA", namedCurve: "P-256" },
+      false,
+      ["verify"]
+    );
+    const clientDataHash = new Uint8Array(
+      await crypto.subtle.digest("SHA-256", new TextEncoder().encode(assertion.clientDataJSON))
+    );
+    const signedPayload = new Uint8Array(assertion.authenticatorData.length + clientDataHash.length);
+    signedPayload.set(assertion.authenticatorData, 0);
+    signedPayload.set(clientDataHash, assertion.authenticatorData.length);
+    const p1363Sig = derEcdsaToP1363(assertion.signature);
+
+    const verified = await crypto.subtle.verify(
+      { name: "ECDSA", hash: { name: "SHA-256" } },
+      verifyKey,
+      p1363Sig.buffer as ArrayBuffer,
+      signedPayload.buffer as ArrayBuffer
+    );
+    assert.equal(verified, true);
   });
 });

@@ -389,23 +389,82 @@ export function isWebPageUrl(rawUrl?: string): boolean {
   return !isInternalBrowserHost(str);
 }
 
+const IPV4_REGEX = /^(?:(?:25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.){3}(?:25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)$/;
+
+/**
+ * Validates and canonicalizes an IPv6 literal (bare or bracketed) to RFC 5952 lowercase form.
+ * Returns null for non-IPv6 inputs such as "db:5432" or "cafe:8080".
+ */
+function canonicalizeIpv6(raw: string): string | null {
+  if (!raw) return null;
+  let clean = raw.trim().toLowerCase();
+  if (clean.startsWith("[") && clean.endsWith("]")) {
+    clean = clean.slice(1, -1);
+  }
+  if (!clean || !clean.includes(":") || !/^[0-9a-f:.]+$/.test(clean)) {
+    return null;
+  }
+
+  // Valid IPv6 addresses always contain at least 2 colons
+  if (clean.split(":").length - 1 < 2) {
+    return null;
+  }
+
+  const doubleColonParts = clean.split("::");
+  if (doubleColonParts.length > 2) return null;
+
+  const isHexHextet = (chunk: string) => /^[0-9a-f]{1,4}$/.test(chunk);
+  const parseSide = (side: string, allowIpv4Tail: boolean): number => {
+    if (!side) return 0;
+    const chunks = side.split(":");
+    let groups = 0;
+    for (let i = 0; i < chunks.length; i++) {
+      const chunk = chunks[i];
+      if (!chunk) return -1;
+      if (allowIpv4Tail && i === chunks.length - 1 && chunk.includes(".")) {
+        if (!IPV4_REGEX.test(chunk)) return -1;
+        groups += 2;
+      } else if (isHexHextet(chunk)) {
+        groups += 1;
+      } else {
+        return -1;
+      }
+    }
+    return groups;
+  };
+
+  if (doubleColonParts.length === 2) {
+    const leftGroups = parseSide(doubleColonParts[0], false);
+    const rightGroups = parseSide(doubleColonParts[1], true);
+    if (leftGroups < 0 || rightGroups < 0 || leftGroups + rightGroups >= 8) {
+      return null;
+    }
+  } else {
+    if (parseSide(clean, true) !== 8) return null;
+  }
+
+  try {
+    const parsed = new URL(`http://[${clean}]`);
+    const h = parsed.hostname.toLowerCase();
+    if (h.startsWith("[") && h.endsWith("]")) {
+      return h.slice(1, -1);
+    }
+  } catch {
+    return null;
+  }
+
+  return clean;
+}
+
 /**
  * Detects whether a hostname string is an IPv4 or IPv6 address.
  */
 export function isIpAddress(host: string): boolean {
   if (!host) return false;
   const clean = host.trim().toLowerCase().replace(/^\[/, "").replace(/\]$/, "");
-  
-  // IPv4 regex (0.0.0.0 to 255.255.255.255)
-  const ipv4Regex = /^(?:(?:25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.){3}(?:25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)$/;
-  if (ipv4Regex.test(clean)) return true;
 
-  // IPv6 detection (contains colons and valid hex chunks or ::)
-  if (clean.includes(":") && /^[0-9a-f:]+$/.test(clean)) {
-    return true;
-  }
-
-  return false;
+  if (IPV4_REGEX.test(clean)) return true;
+  return canonicalizeIpv6(clean) !== null;
 }
 
 const OPAQUE_NON_WEB_PREFIXES = [
@@ -441,9 +500,12 @@ export function extractDomainHost(rawUrlOrDomain?: string): string {
     return "";
   }
 
-  // Allow bare unbracketed IPv6 inputs (e.g. "::1" or "2001:db8::1")
-  if (!trimmed.includes("://") && trimmed.includes(":") && isIpAddress(trimmed)) {
-    return trimmed.startsWith("[") ? trimmed.slice(1, -1) : trimmed;
+  // Allow bare (or bare bracketed) IPv6 literals without scheme, canonicalizing form
+  if (!trimmed.includes("://")) {
+    const canonicalV6 = canonicalizeIpv6(trimmed);
+    if (canonicalV6) {
+      return canonicalV6;
+    }
   }
 
   let parsed: URL;
@@ -465,14 +527,17 @@ export function extractDomainHost(rawUrlOrDomain?: string): string {
   // Accept bracketed notation only when the authority host itself is a valid IPv6 literal
   if (host.startsWith("[") || host.endsWith("]")) {
     if (host.startsWith("[") && host.endsWith("]")) {
-      const inner = host.slice(1, -1);
-      return inner.includes(":") && isIpAddress(inner) ? inner : "";
+      return canonicalizeIpv6(host.slice(1, -1)) || "";
     }
     return "";
   }
 
   if (!isIpAddress(host) && host.startsWith("www.")) {
-    host = host.slice(4);
+    const { registrableDomain, isTrustedSuffix } = parseRegistrableHost(host);
+    // Preserve "www" when it is itself the registrable tenant label (e.g. www.github.io)
+    if (isTrustedSuffix ? host !== registrableDomain : host.slice(4).includes(".")) {
+      host = host.slice(4);
+    }
   }
 
   if (isInternalBrowserHost(host)) return "";
