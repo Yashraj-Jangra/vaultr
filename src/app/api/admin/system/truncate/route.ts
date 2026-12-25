@@ -31,10 +31,7 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    // 4. Purge S3 attachments & avatars before removing user/vault database rows
-    await purgeAllBuckets();
-
-    // 5. Clear database tables in foreign-key order and reset verification & aggregate stats
+    // 4. Clear database tables in foreign-key order first so DB rollbacks leave S3 untouched
     await db.transaction(async (tx) => {
       await tx.delete(vaultItems);
       await tx.delete(session);
@@ -49,6 +46,22 @@ export async function POST(req: NextRequest) {
           set: { totalEntries: 0 },
         });
     });
+
+    // 5. Purge S3 attachments & avatars after DB deletion commits; propagate partial failure
+    try {
+      await purgeAllBuckets();
+    } catch (storageErr) {
+      console.error("[truncate POST] storage purge incomplete:", storageErr);
+      return NextResponse.json(
+        {
+          success: false,
+          partial: true,
+          error:
+            "Database tables truncated, but MinIO/S3 object purge failed. Empty the attachments and avatars buckets directly in object storage before reusing this instance.",
+        },
+        { status: 502 }
+      );
+    }
 
     return NextResponse.json({ success: true, message: "All system data truncated successfully." });
   } catch (err) {

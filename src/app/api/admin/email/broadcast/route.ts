@@ -82,20 +82,28 @@ export async function POST(req: NextRequest) {
               attachments,
             });
 
-            await db.insert(emailLogs).values({
-              recipient: u.email,
-              subject,
-              status: "sent",
-            });
+            try {
+              await db.insert(emailLogs).values({
+                recipient: u.email,
+                subject,
+                status: "sent",
+              });
+            } catch (logErr) {
+              console.error("[admin/email/broadcast] sent log insert failed:", logErr);
+            }
 
             return { email: u.email, status: "sent" as const };
           } catch (e: any) {
-            await db.insert(emailLogs).values({
-              recipient: u.email,
-              subject,
-              status: "failed",
-              error: e?.message || "Unknown SMTP error",
-            });
+            try {
+              await db.insert(emailLogs).values({
+                recipient: u.email,
+                subject,
+                status: "failed",
+                error: e?.message || "Unknown SMTP error",
+              });
+            } catch (logErr) {
+              console.error("[admin/email/broadcast] failure log insert failed:", logErr);
+            }
             return { email: u.email, status: "failed" as const, error: e?.message || "Send failed" };
           }
         })

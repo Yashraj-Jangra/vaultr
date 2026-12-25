@@ -197,16 +197,12 @@ export async function PATCH(req: NextRequest) {
       );
     }
 
-    const normFrom = normalizeFolderPath(parsed.data.from);
-    if ("error" in normFrom) {
-      return NextResponse.json({ error: normFrom.error }, { status: 422 });
-    }
+    const from = parsed.data.from;
     const normTo = normalizeFolderPath(parsed.data.to);
     if ("error" in normTo) {
       return NextResponse.json({ error: normTo.error }, { status: 422 });
     }
 
-    const from = normFrom.path;
     const to = normTo.path;
 
     if (from === to) {
@@ -275,11 +271,7 @@ export async function DELETE(req: NextRequest) {
       );
     }
 
-    const normName = normalizeFolderPath(parsed.data.name);
-    if ("error" in normName) {
-      return NextResponse.json({ error: normName.error }, { status: 422 });
-    }
-    const name = normName.path;
+    const name = parsed.data.name;
     const { disposition } = parsed.data;
     const now = new Date();
     const namePrefix = `${name}/`;

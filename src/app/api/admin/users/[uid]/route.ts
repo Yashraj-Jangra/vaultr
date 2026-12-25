@@ -52,6 +52,10 @@ export async function PATCH(
               target: userProfiles.userId,
               set: { disabled: true },
             });
+          await tx
+            .update(schema.user)
+            .set({ banned: true, banReason: "Account disabled by administrator", banExpires: null })
+            .where(eq(schema.user.id, uid));
           await tx.delete(schema.session).where(eq(schema.session.userId, uid));
         });
         auditLog({
@@ -64,13 +68,19 @@ export async function PATCH(
         return NextResponse.json({ success: true, message: "User disabled and active sessions revoked" });
 
       case "enable":
-        await db
-          .insert(userProfiles)
-          .values({ userId: uid, disabled: false })
-          .onConflictDoUpdate({
-            target: userProfiles.userId,
-            set: { disabled: false },
-          });
+        await db.transaction(async (tx) => {
+          await tx
+            .insert(userProfiles)
+            .values({ userId: uid, disabled: false })
+            .onConflictDoUpdate({
+              target: userProfiles.userId,
+              set: { disabled: false },
+            });
+          await tx
+            .update(schema.user)
+            .set({ banned: false, banReason: null, banExpires: null })
+            .where(eq(schema.user.id, uid));
+        });
         auditLog({
           event: "admin.user.enabled",
           uid: adminUser.id,

@@ -158,16 +158,16 @@ export class VaultrApiClient {
   }
 
   /** Rename a folder across all items (PATCH /api/vault/folders) */
-  async renameFolder(from: string, to: string): Promise<{ updated: number }> {
-    return this.request<{ updated: number }>("/api/vault/folders", {
+  async renameFolder(from: string, to: string): Promise<{ updated: number; customFolders?: string[] }> {
+    return this.request<{ updated: number; customFolders?: string[] }>("/api/vault/folders", {
       method: "PATCH",
       body: JSON.stringify({ from, to }),
     });
   }
 
   /** Delete a folder (DELETE /api/vault/folders) */
-  async deleteFolder(name: string, disposition: "uncategorize" | "trash" = "uncategorize"): Promise<{ updated: number; disposition: string }> {
-    return this.request<{ updated: number; disposition: string }>("/api/vault/folders", {
+  async deleteFolder(name: string, disposition: "uncategorize" | "trash" = "uncategorize"): Promise<{ updated: number; disposition: string; customFolders?: string[] }> {
+    return this.request<{ updated: number; disposition: string; customFolders?: string[] }>("/api/vault/folders", {
       method: "DELETE",
       body: JSON.stringify({ name, disposition }),
     });

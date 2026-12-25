@@ -32,6 +32,80 @@ function isValidAvatarSlug(slug: string[] | undefined): slug is string[] {
   );
 }
 
+function parseIfNoneMatchTags(header: string): string[] {
+  const tags: string[] = [];
+  let current = "";
+  let inQuotes = false;
+  let escaped = false;
+
+  for (let i = 0; i < header.length; i++) {
+    const ch = header[i];
+    if (escaped) {
+      current += ch;
+      escaped = false;
+      continue;
+    }
+    if (ch === "\\" && inQuotes) {
+      current += ch;
+      escaped = true;
+      continue;
+    }
+    if (ch === '"') {
+      inQuotes = !inQuotes;
+      current += ch;
+      continue;
+    }
+    if (ch === "," && !inQuotes) {
+      const trimmed = current.trim();
+      if (trimmed) tags.push(trimmed);
+      current = "";
+      continue;
+    }
+    current += ch;
+  }
+
+  const last = current.trim();
+  if (last) tags.push(last);
+  return tags;
+}
+
+function normalizeEntityTag(tag: string): string {
+  return tag.startsWith("W/") ? tag.slice(2).trim() : tag.trim();
+}
+
+function matchesIfNoneMatch(header: string | null, currentEtag: string): boolean {
+  if (!header) return false;
+  const trimmed = header.trim();
+  if (!trimmed) return false;
+  if (trimmed === "*") return true;
+
+  const target = normalizeEntityTag(currentEtag);
+  return parseIfNoneMatchTags(trimmed).some((tag) => {
+    if (tag === "*") return true;
+    return normalizeEntityTag(tag) === target;
+  });
+}
+
+async function releaseS3Body(body: unknown): Promise<void> {
+  if (!body || typeof body !== "object") return;
+  const stream = body as {
+    destroy?: () => void;
+    cancel?: () => Promise<unknown>;
+    transformToByteArray?: () => Promise<Uint8Array>;
+  };
+  try {
+    if (typeof stream.destroy === "function") {
+      stream.destroy();
+    } else if (typeof stream.cancel === "function") {
+      await stream.cancel();
+    } else if (typeof stream.transformToByteArray === "function") {
+      await stream.transformToByteArray();
+    }
+  } catch {
+    // Ignore stream teardown errors
+  }
+}
+
 export async function GET(
   req: NextRequest,
   { params }: { params: Promise<{ slug: string[] }> }
@@ -53,7 +127,8 @@ export async function GET(
     }
 
     const etag = obj.ETag || undefined;
-    if (etag && req.headers.get("if-none-match") === etag) {
+    if (etag && matchesIfNoneMatch(req.headers.get("if-none-match"), etag)) {
+      await releaseS3Body(obj.Body);
       return new NextResponse(null, {
         status: 304,
         headers: {

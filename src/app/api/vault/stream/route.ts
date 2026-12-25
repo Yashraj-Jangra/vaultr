@@ -53,6 +53,11 @@ export async function GET(req: NextRequest) {
 
   const stream = new ReadableStream({
     async start(controller) {
+      if (req.signal.aborted) {
+        try { controller.close(); } catch { /* ignore */ }
+        return;
+      }
+
       function send(data: unknown) {
         try {
           controller.enqueue(encoder.encode(`data: ${JSON.stringify(data)}\n\n`));
