@@ -85,7 +85,7 @@ async function ensureBucketExists(bucket: string, isPublic = false): Promise<voi
 //                        Set this to your public-facing domain, e.g. https://api.example.com
 //                        Falls back to MINIO_ENDPOINT if not set (fine for local dev).
 //
-const MINIO_S3_ENDPOINT  = process.env.MINIO_ENDPOINT   || "http://localhost:9000";
+const MINIO_S3_ENDPOINT = process.env.MINIO_ENDPOINT || "http://localhost:9000";
 export const MINIO_PUBLIC_BASE = (
   process.env.MINIO_PUBLIC_URL || MINIO_S3_ENDPOINT
 ).replace(/\/$/, ""); // strip trailing slash
@@ -95,15 +95,15 @@ export const s3 = new S3Client({
   endpoint: MINIO_S3_ENDPOINT,
   region: "us-east-1",          // MinIO requires any string here; value is ignored
   credentials: {
-    accessKeyId:     process.env.MINIO_ROOT_USER     ?? "vaultr",
+    accessKeyId: process.env.MINIO_ROOT_USER ?? "vaultr",
     secretAccessKey: process.env.MINIO_ROOT_PASSWORD ?? "",
   },
   forcePathStyle: true,          // Required for MinIO (vs AWS S3 virtual-hosted style)
   requestChecksumCalculation: "WHEN_REQUIRED", // Disable default CRC32 checksums for MinIO/S3-compatible compatibility
 });
 
-export const AVATAR_BUCKET      = process.env.MINIO_BUCKET_AVATARS      ?? "avatars";
-export const ATTACHMENTS_BUCKET = process.env.MINIO_BUCKET_ATTACHMENTS  ?? "attachments";
+export const AVATAR_BUCKET = process.env.MINIO_BUCKET_AVATARS ?? "avatars";
+export const ATTACHMENTS_BUCKET = process.env.MINIO_BUCKET_ATTACHMENTS ?? "attachments";
 
 // Trigger self-healing initialization for both buckets immediately
 ensureBucketExists(AVATAR_BUCKET, true).catch((e) =>
@@ -188,9 +188,9 @@ export async function uploadAvatar(
 
   await s3.send(
     new PutObjectCommand({
-      Bucket:      AVATAR_BUCKET,
-      Key:         key,
-      Body:        file,
+      Bucket: AVATAR_BUCKET,
+      Key: key,
+      Body: file,
       ContentType: contentType,
     })
   );
@@ -242,11 +242,11 @@ export async function uploadAttachment(
 
   await s3.send(
     new PutObjectCommand({
-      Bucket:      ATTACHMENTS_BUCKET,
-      Key:         key,
-      Body:        encryptedBytes,
+      Bucket: ATTACHMENTS_BUCKET,
+      Key: key,
+      Body: encryptedBytes,
       ContentType: "application/octet-stream",
-      Metadata:    { "x-original-mime": mimeType },
+      Metadata: { "x-original-mime": mimeType },
     })
   );
 
@@ -289,6 +289,48 @@ export async function deleteAllUserAttachments(userId: string): Promise<void> {
 
   const keys = (listed.Contents ?? []).map((obj) => obj.Key).filter(Boolean) as string[];
   await Promise.all(keys.map((k) => deleteAttachment(k)));
+}
+
+function isNoSuchBucketError(err: unknown): boolean {
+  if (!err || typeof err !== "object") return false;
+  const e = err as { name?: string; Code?: string; $metadata?: { httpStatusCode?: number } };
+  return (
+    e.name === "NoSuchBucket" ||
+    e.Code === "NoSuchBucket" ||
+    e.$metadata?.httpStatusCode === 404
+  );
+}
+
+async function emptyBucket(bucket: string): Promise<void> {
+  try {
+    let continuationToken: string | undefined;
+    do {
+      const listed = await s3.send(
+        new ListObjectsV2Command({
+          Bucket: bucket,
+          ContinuationToken: continuationToken,
+        })
+      );
+      const keys = (listed.Contents ?? []).map((obj) => obj.Key).filter(Boolean) as string[];
+      if (keys.length > 0) {
+        await Promise.all(
+          keys.map((k) => s3.send(new DeleteObjectCommand({ Bucket: bucket, Key: k })))
+        );
+      }
+      continuationToken = listed.IsTruncated ? listed.NextContinuationToken : undefined;
+    } while (continuationToken);
+  } catch (err) {
+    if (isNoSuchBucketError(err)) return;
+    throw err;
+  }
+}
+
+/**
+ * Deletes every object in the attachments and avatars buckets during a system truncate.
+ * Propagates unexpected storage errors while treating absent buckets as empty.
+ */
+export async function purgeAllBuckets(): Promise<void> {
+  await Promise.all([emptyBucket(ATTACHMENTS_BUCKET), emptyBucket(AVATAR_BUCKET)]);
 }
 
 /**

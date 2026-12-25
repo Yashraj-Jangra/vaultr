@@ -38,7 +38,13 @@ export type AuditEventKey =
   | "email.broadcast"
   | "admin.record.updated"
   | "admin.record.deleted"
-  | "admin.integrity.fixed";
+  | "admin.integrity.fixed"
+  | "admin.user.disabled"
+  | "admin.user.enabled"
+  | "admin.user.promoted"
+  | "admin.user.demoted"
+  | "admin.user.sessions_revoked"
+  | "admin.user.deleted";
 
 // ─── Entry shape ──────────────────────────────────────────────────────────────
 
@@ -115,6 +121,12 @@ const WEBHOOK_META: Record<AuditEventKey, WebhookMeta> = {
   "admin.record.updated":       { emoji: "✏️", color: 0x3498db, label: "Admin Record Updated" },
   "admin.record.deleted":       { emoji: "🗑️", color: 0xe74c3c, label: "Admin Record Deleted" },
   "admin.integrity.fixed":      { emoji: "🛠️", color: 0x2ecc71, label: "Database Integrity Restored" },
+  "admin.user.disabled":        { emoji: "🚫", color: 0xe67e22, label: "User Disabled" },
+  "admin.user.enabled":         { emoji: "✅", color: 0x2ecc71, label: "User Enabled" },
+  "admin.user.promoted":        { emoji: "⬆️", color: 0x9b59b6, label: "User Promoted to Admin" },
+  "admin.user.demoted":         { emoji: "⬇️", color: 0xe67e22, label: "User Demoted from Admin" },
+  "admin.user.sessions_revoked":{ emoji: "🛑", color: 0xe74c3c, label: "User Sessions Revoked" },
+  "admin.user.deleted":         { emoji: "🗑️", color: 0xe74c3c, label: "User Deleted by Admin" },
 };
 
 // ─── Public API ───────────────────────────────────────────────────────────────

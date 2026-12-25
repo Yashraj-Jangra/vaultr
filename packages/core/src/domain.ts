@@ -338,23 +338,28 @@ export function isWebProtocol(protocol?: string): boolean {
   return p === "http:" || p === "https:" || p === "http" || p === "https";
 }
 
+const INTERNAL_BROWSER_HOSTS = new Set([
+  "newtab",
+  "new-tab-page",
+  "blank",
+  "about",
+  "extensions",
+  "settings",
+  "flags",
+  "history",
+  "downloads",
+  "bookmarks",
+  "chrome",
+  "edge",
+  "chrome-extension",
+  "chrome-untrusted",
+]);
+
 export function isInternalBrowserHost(hostname?: string): boolean {
   if (!hostname) return true;
   const h = hostname.toLowerCase().trim();
   if (!h || h.includes("://")) return true;
-  const internalHosts = [
-    "newtab",
-    "new-tab-page",
-    "blank",
-    "about",
-    "extensions",
-    "settings",
-    "flags",
-    "history",
-    "downloads",
-    "bookmarks",
-  ];
-  return internalHosts.includes(h) || h.startsWith("chrome") || h.startsWith("edge");
+  return INTERNAL_BROWSER_HOSTS.has(h);
 }
 
 export function isWebPageUrl(rawUrl?: string): boolean {

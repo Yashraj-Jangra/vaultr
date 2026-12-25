@@ -3,8 +3,9 @@ export const runtime = "nodejs";
 import { NextRequest, NextResponse } from "next/server";
 import { verifyUserToken } from "@/lib/auth/verifyUser";
 import { db } from "@/db";
-import { user, account, session, vaultItems, userProfiles } from "@/db/schema";
+import { user, account, session, vaultItems, userProfiles, verification, configStats } from "@/db/schema";
 import { eq } from "drizzle-orm";
+import { purgeAllBuckets } from "@/lib/storage";
 
 export async function POST(req: NextRequest) {
   try {
@@ -30,11 +31,37 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    // Delete all vault items first due to foreign keys
-    await db.delete(vaultItems);
-    await db.delete(session);
-    await db.delete(account);
-    await db.delete(user);
+    // 4. Clear database tables in foreign-key order first so DB rollbacks leave S3 untouched
+    await db.transaction(async (tx) => {
+      await tx.delete(vaultItems);
+      await tx.delete(session);
+      await tx.delete(account);
+      await tx.delete(verification);
+      await tx.delete(user);
+      await tx
+        .insert(configStats)
+        .values({ id: 1, totalEntries: 0 })
+        .onConflictDoUpdate({
+          target: configStats.id,
+          set: { totalEntries: 0 },
+        });
+    });
+
+    // 5. Purge S3 attachments & avatars after DB deletion commits; propagate partial failure
+    try {
+      await purgeAllBuckets();
+    } catch (storageErr) {
+      console.error("[truncate POST] storage purge incomplete:", storageErr);
+      return NextResponse.json(
+        {
+          success: false,
+          partial: true,
+          error:
+            "Database tables truncated, but MinIO/S3 object purge failed. Empty the attachments and avatars buckets directly in object storage before reusing this instance.",
+        },
+        { status: 502 }
+      );
+    }
 
     return NextResponse.json({ success: true, message: "All system data truncated successfully." });
   } catch (err) {

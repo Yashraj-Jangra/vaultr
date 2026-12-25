@@ -67,6 +67,7 @@ export async function POST(req: NextRequest) {
     // 1. Batch insert new items
     if (toInsert.length > 0) {
       try {
+        const importNow = new Date();
         const itemsToInsert = toInsert.map((item) => ({
           userId:        user.id,
           name:          item.name,
@@ -77,7 +78,8 @@ export async function POST(req: NextRequest) {
           favorite:      item.favorite,
           hasTotp:       item.hasTotp,
           tags:          item.tags,
-          createdAt:     new Date(),
+          createdAt:     importNow,
+          updatedAt:     importNow,
         }));
 
         const inserted = await db
@@ -92,6 +94,7 @@ export async function POST(req: NextRequest) {
         // Fallback: try individual inserts to isolate failures
         for (const item of toInsert) {
           try {
+            const singleNow = new Date();
             const single = await db
               .insert(vaultItems)
               .values({
@@ -104,7 +107,8 @@ export async function POST(req: NextRequest) {
                 favorite:      item.favorite,
                 hasTotp:       item.hasTotp,
                 tags:          item.tags,
-                createdAt:     new Date(),
+                createdAt:     singleNow,
+                updatedAt:     singleNow,
               })
               .returning({ id: vaultItems.id });
             if (single.length > 0) {
@@ -155,6 +159,7 @@ export async function POST(req: NextRequest) {
                 hasTotp:       item.hasTotp,
                 tags:          item.tags,
                 createdAt:     now,
+                updatedAt:     now,
               })
               .returning({ id: vaultItems.id });
             if (createdFallback.length > 0) {

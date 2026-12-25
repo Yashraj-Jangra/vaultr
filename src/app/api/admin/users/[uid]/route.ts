@@ -7,78 +7,158 @@ import { db } from "@/db";
 import { userProfiles } from "@/db/schema";
 import * as schema from "@/db/schema";
 import { eq } from "drizzle-orm";
-
+import { auditLog } from "@/lib/auditLog";
+import { getClientIp } from "@/lib/getClientIp";
 import { deleteAvatar, deleteAllUserAttachments } from "@/lib/storage";
+
+const SELF_PROTECTED_ACTIONS = new Set(["disable", "demote", "delete"]);
 
 export async function PATCH(
   req: NextRequest,
   { params }: { params: Promise<{ uid: string }> }  // Next.js 16 — dynamic params are Promises
 ) {
   try {
-    await verifyAdminToken(req);
+    const adminUser = await verifyAdminToken(req);
     const { uid } = await params;
-    const { action } = await req.json();
+
+    let body: { action?: unknown };
+    try {
+      body = await req.json();
+    } catch {
+      return NextResponse.json({ error: "Invalid JSON request body" }, { status: 400 });
+    }
+
+    const action = typeof body?.action === "string" ? body.action : "";
+    if (!action) {
+      return NextResponse.json({ error: "Action is required" }, { status: 400 });
+    }
+
+    if (uid === adminUser.id && SELF_PROTECTED_ACTIONS.has(action)) {
+      return NextResponse.json(
+        { error: `Administrators cannot perform "${action}" on their own active account.` },
+        { status: 400 }
+      );
+    }
+
+    const clientIp = getClientIp(req);
 
     switch (action) {
       case "disable":
-        // Upsert profile row with disabled = true
-        await db
-          .insert(userProfiles)
-          .values({ userId: uid, disabled: true })
-          .onConflictDoUpdate({
-            target: userProfiles.userId,
-            set: { disabled: true },
-          });
-        return NextResponse.json({ success: true, message: "User disabled" });
+        await db.transaction(async (tx) => {
+          await tx
+            .insert(userProfiles)
+            .values({ userId: uid, disabled: true })
+            .onConflictDoUpdate({
+              target: userProfiles.userId,
+              set: { disabled: true },
+            });
+          await tx
+            .update(schema.user)
+            .set({ banned: true, banReason: "Account disabled by administrator", banExpires: null })
+            .where(eq(schema.user.id, uid));
+          await tx.delete(schema.session).where(eq(schema.session.userId, uid));
+        });
+        auditLog({
+          event: "admin.user.disabled",
+          uid: adminUser.id,
+          email: adminUser.email ?? undefined,
+          ip: clientIp,
+          meta: { targetUserId: uid },
+        });
+        return NextResponse.json({ success: true, message: "User disabled and active sessions revoked" });
 
       case "enable":
-        await db
-          .insert(userProfiles)
-          .values({ userId: uid, disabled: false })
-          .onConflictDoUpdate({
-            target: userProfiles.userId,
-            set: { disabled: false },
-          });
+        await db.transaction(async (tx) => {
+          await tx
+            .insert(userProfiles)
+            .values({ userId: uid, disabled: false })
+            .onConflictDoUpdate({
+              target: userProfiles.userId,
+              set: { disabled: false },
+            });
+          await tx
+            .update(schema.user)
+            .set({ banned: false, banReason: null, banExpires: null })
+            .where(eq(schema.user.id, uid));
+        });
+        auditLog({
+          event: "admin.user.enabled",
+          uid: adminUser.id,
+          email: adminUser.email ?? undefined,
+          ip: clientIp,
+          meta: { targetUserId: uid },
+        });
         return NextResponse.json({ success: true, message: "User enabled" });
 
       case "promote":
-        await db
-          .insert(userProfiles)
-          .values({ userId: uid, role: "admin" })
-          .onConflictDoUpdate({
-            target: userProfiles.userId,
-            set: { role: "admin" },
-          });
+        await db.transaction(async (tx) => {
+          await tx
+            .insert(userProfiles)
+            .values({ userId: uid, role: "admin" })
+            .onConflictDoUpdate({
+              target: userProfiles.userId,
+              set: { role: "admin" },
+            });
+          await tx.update(schema.user).set({ role: "admin" }).where(eq(schema.user.id, uid));
+        });
+        auditLog({
+          event: "admin.user.promoted",
+          uid: adminUser.id,
+          email: adminUser.email ?? undefined,
+          ip: clientIp,
+          meta: { targetUserId: uid, role: "admin" },
+        });
         return NextResponse.json({ success: true, message: "User promoted to admin" });
 
       case "demote":
-        await db
-          .insert(userProfiles)
-          .values({ userId: uid, role: "user" })
-          .onConflictDoUpdate({
-            target: userProfiles.userId,
-            set: { role: "user" },
-          });
+        await db.transaction(async (tx) => {
+          await tx
+            .insert(userProfiles)
+            .values({ userId: uid, role: "user" })
+            .onConflictDoUpdate({
+              target: userProfiles.userId,
+              set: { role: "user" },
+            });
+          await tx.update(schema.user).set({ role: "user" }).where(eq(schema.user.id, uid));
+        });
+        auditLog({
+          event: "admin.user.demoted",
+          uid: adminUser.id,
+          email: adminUser.email ?? undefined,
+          ip: clientIp,
+          meta: { targetUserId: uid, role: "user" },
+        });
         return NextResponse.json({ success: true, message: "User demoted from admin" });
 
       case "revoke_sessions":
-        // Delete all sessions for the user in the database directly
         await db.delete(schema.session).where(eq(schema.session.userId, uid));
+        auditLog({
+          event: "admin.user.sessions_revoked",
+          uid: adminUser.id,
+          email: adminUser.email ?? undefined,
+          ip: clientIp,
+          meta: { targetUserId: uid },
+        });
         return NextResponse.json({ success: true, message: "All active sessions revoked" });
 
       case "delete":
-        // 1. Purge user avatar and encrypted file attachments from MinIO S3 before deleting database records
         await Promise.all([
           deleteAvatar(uid).catch(() => {}),
           deleteAllUserAttachments(uid).catch(() => {}),
         ]);
 
-        // 2. Better Auth admin delete — removes user + cascades to db tables (vault_items, attachments rows, sessions)
         await auth.api.removeUser({
           body: {
             userId: uid,
           },
           headers: req.headers,
+        });
+        auditLog({
+          event: "admin.user.deleted",
+          uid: adminUser.id,
+          email: adminUser.email ?? undefined,
+          ip: clientIp,
+          meta: { targetUserId: uid },
         });
         return NextResponse.json({ success: true, message: "User deleted" });
 

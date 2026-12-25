@@ -2,6 +2,7 @@
 
 import React, { useState, useEffect } from "react";
 import { X, Save, AlertCircle } from "lucide-react";
+import { isSecretColumnEditable } from "@/lib/adminDbSafety";
 
 interface RecordEditModalProps {
   isOpen: boolean;
@@ -39,14 +40,27 @@ export function RecordEditModal({ isOpen, onClose, tableName, record, onSave }: 
     setSaving(true);
     setError(null);
     try {
+      const payload = Object.fromEntries(
+        Object.entries(formData).filter(
+          ([key]) => key !== pkField && isSecretColumnEditable(tableName, key)
+        )
+      );
       const res = await fetch(`/api/admin/database/${tableName}/${record[pkField]}`, {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(formData),
+        body: JSON.stringify(payload),
       });
 
       if (!res.ok) {
-        throw new Error(await res.text());
+        const text = await res.text();
+        let message = text;
+        try {
+          const parsed = JSON.parse(text);
+          if (parsed?.error) message = parsed.error;
+        } catch {
+          // Use raw response text
+        }
+        throw new Error(message || "Failed to update record.");
       }
 
       onSave();
@@ -87,6 +101,8 @@ export function RecordEditModal({ isOpen, onClose, tableName, record, onSave }: 
           <form id="edit-record-form" onSubmit={handleSubmit} className="space-y-5">
             {Object.entries(formData).map(([key, value]) => {
               const isPk = key === pkField;
+              const isReadOnlySecret = !isSecretColumnEditable(tableName, key);
+              const isReadOnly = isPk || isReadOnlySecret;
               const isBoolean = typeof value === "boolean";
               const isObject = typeof value === "object" && value !== null;
               
@@ -109,13 +125,14 @@ export function RecordEditModal({ isOpen, onClose, tableName, record, onSave }: 
                 <div key={key}>
                   <label className="block text-xs font-semibold text-[var(--fg-muted)] uppercase tracking-wider mb-2">
                     {key}
+                    {isReadOnlySecret ? " (Redacted)" : ""}
                   </label>
                   {isBoolean ? (
                     <div className="flex items-center gap-3">
                       <input
                         type="checkbox"
                         checked={value || false}
-                        disabled={isPk}
+                        disabled={isReadOnly}
                         onChange={(e) => handleChange(key, e.target.checked)}
                         className="w-5 h-5 accent-[var(--accent)] rounded border-[var(--border)] cursor-pointer"
                       />
@@ -124,7 +141,7 @@ export function RecordEditModal({ isOpen, onClose, tableName, record, onSave }: 
                   ) : isLongText ? (
                     <textarea
                       value={displayValue || ""}
-                      disabled={isPk}
+                      disabled={isReadOnly}
                       onChange={(e) => {
                         let newVal: any = e.target.value;
                         if (isObject) {
@@ -132,15 +149,15 @@ export function RecordEditModal({ isOpen, onClose, tableName, record, onSave }: 
                         }
                         handleChange(key, newVal);
                       }}
-                      className={`w-full rounded-lg border border-[var(--border)] bg-[var(--bg)] p-3 text-sm text-[var(--fg)] focus:border-[var(--accent)] focus:outline-none focus:ring-1 focus:ring-[var(--accent)] font-mono min-h-[120px] resize-y custom-scrollbar ${isPk ? 'opacity-50 cursor-not-allowed' : ''}`}
+                      className={`w-full rounded-lg border border-[var(--border)] bg-[var(--bg)] p-3 text-sm text-[var(--fg)] focus:border-[var(--accent)] focus:outline-none focus:ring-1 focus:ring-[var(--accent)] font-mono min-h-[120px] resize-y custom-scrollbar ${isReadOnly ? 'opacity-50 cursor-not-allowed' : ''}`}
                     />
                   ) : (
                     <input
                       type="text"
                       value={displayValue || ""}
-                      disabled={isPk}
+                      disabled={isReadOnly}
                       onChange={(e) => handleChange(key, e.target.value)}
-                      className={`w-full rounded-lg border border-[var(--border)] bg-[var(--bg)] p-2.5 text-sm text-[var(--fg)] focus:border-[var(--accent)] focus:outline-none focus:ring-1 focus:ring-[var(--accent)] ${isPk ? 'opacity-50 cursor-not-allowed font-mono' : ''}`}
+                      className={`w-full rounded-lg border border-[var(--border)] bg-[var(--bg)] p-2.5 text-sm text-[var(--fg)] focus:border-[var(--accent)] focus:outline-none focus:ring-1 focus:ring-[var(--accent)] ${isReadOnly ? 'opacity-50 cursor-not-allowed font-mono' : ''}`}
                     />
                   )}
                 </div>
