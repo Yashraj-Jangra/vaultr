@@ -36,20 +36,35 @@ export async function POST(req: NextRequest) {
     const user = await verifyUserToken(req);
 
     const clientIp = getClientIp(req);
-    const rlKey = `schedule_delete_post:${user.id}:${clientIp}`;
-    const rl = rateLimit(rlKey, RATE_LIMIT_OPTIONS);
-    const headers = getRateLimitHeaders(rl);
-
-    if (!rl.success) {
+    const userRl = rateLimit(`schedule_delete_post:user:${user.id}`, RATE_LIMIT_OPTIONS);
+    if (!userRl.success) {
       return NextResponse.json(
         { error: "Too many schedule deletion requests. Please wait." },
-        { status: 429, headers }
+        { status: 429, headers: getRateLimitHeaders(userRl) }
       );
     }
 
-    const body = await req.json();
+    const ipRl = rateLimit(`schedule_delete_post:ip:${clientIp}`, {
+      limit: RATE_LIMIT_OPTIONS.limit * 2,
+      windowMs: RATE_LIMIT_OPTIONS.windowMs,
+    });
+    const headers = getRateLimitHeaders(userRl);
 
-    if (body.confirm !== "DELETE") {
+    if (!ipRl.success) {
+      return NextResponse.json(
+        { error: "Too many schedule deletion requests. Please wait." },
+        { status: 429, headers: getRateLimitHeaders(ipRl) }
+      );
+    }
+
+    let body: { confirm?: unknown } | null = null;
+    try {
+      body = await req.json();
+    } catch {
+      return NextResponse.json({ error: "Invalid JSON request body" }, { status: 400, headers });
+    }
+
+    if (!body || body.confirm !== "DELETE") {
       return NextResponse.json({ error: 'Confirmation string "DELETE" required' }, { status: 400, headers });
     }
 
@@ -71,7 +86,7 @@ export async function POST(req: NextRequest) {
       const conn = await createTransporter();
       if (conn && user.email) {
         const appUrl = process.env.NEXT_PUBLIC_APP_URL || "";
-        const cancelUrl = `${appUrl}/settings?tab=data`;
+        const cancelUrl = `${appUrl}/settings/data`;
 
         await conn.transporter.sendMail({
           from: conn.fromAddress,

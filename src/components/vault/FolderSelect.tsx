@@ -163,15 +163,19 @@ export function FolderSelect({
     );
   }, [flatOptions, search]);
 
-  const handleCreateConfirm = () => {
+  const handleCreateConfirm = async () => {
     const trimmed = newFolderName.trim();
     if (!trimmed) { setCreating(false); return; }
-    addCustomFolder(trimmed);
-    onChange(trimmed);
-    setNewFolderName("");
-    setCreating(false);
-    setOpen(false);
-    setSearch("");
+    try {
+      await addCustomFolder(trimmed);
+      onChange(trimmed);
+      setNewFolderName("");
+      setCreating(false);
+      setOpen(false);
+      setSearch("");
+    } catch {
+      // Keep UI open if folder creation failed on server
+    }
   };
 
   // Breadcrumb formatting for display
