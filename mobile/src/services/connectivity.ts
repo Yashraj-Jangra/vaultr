@@ -38,15 +38,15 @@ export async function probeServerConnection(serverUrl: string): Promise<boolean>
 export function startConnectivityMonitor(
   getServerUrl: () => string,
   onStatusChange: (isOnline: boolean) => void,
-  onReconnected?: () => void
+  onReconnected?: () => void,
+  getCurrentStatus?: () => boolean
 ): () => void {
-  let wasOnline = true;
-  let intervalId: any = null;
+  let intervalId: ReturnType<typeof setInterval> | null = null;
 
   async function check() {
     const online = await probeServerConnection(getServerUrl());
-    if (online !== wasOnline) {
-      wasOnline = online;
+    const prevOnline = getCurrentStatus ? getCurrentStatus() : true;
+    if (online !== prevOnline) {
       onStatusChange(online);
       if (online && onReconnected) {
         onReconnected();
