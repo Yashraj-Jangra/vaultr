@@ -6,6 +6,8 @@
  * chrome.storage.session. Plaintext master passwords are never stored.
  */
 
+import { generateSecureId } from "@vaultr/core";
+
 export interface ExtensionSessionMeta {
   sessionToken: string;
   userId: string;
@@ -109,10 +111,7 @@ export async function saveExtensionSessionKey(
   meta: Omit<ExtensionSessionMeta, "sessionToken" | "unlockedAt">,
   cryptoKey: CryptoKey
 ): Promise<void> {
-  const sessionToken =
-    typeof globalThis.crypto?.randomUUID === "function"
-      ? globalThis.crypto.randomUUID()
-      : `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+  const sessionToken = generateSecureId();
 
   await clearAllExtKeys();
   const stored = await putExtKey(`${meta.userId}:${sessionToken}`, cryptoKey);

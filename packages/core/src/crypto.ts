@@ -54,6 +54,16 @@ export function generateKdfSalt(byteLength = 16): string {
   return btoa(binary);
 }
 
+/** Generate a cryptographically random session identifier or UUID. */
+export function generateSecureId(byteLength = 16): string {
+  const cryptoApi = typeof globalThis !== "undefined" ? globalThis.crypto : undefined;
+  if (byteLength === 16 && typeof cryptoApi?.randomUUID === "function") {
+    return cryptoApi.randomUUID();
+  }
+  const bytes = getRandomValues(byteLength);
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
 /** Resolve effective KDF parameters, falling back safely to v1 defaults for existing vaults. */
 export function resolveKdfParams(
   userId: string,

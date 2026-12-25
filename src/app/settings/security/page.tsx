@@ -587,9 +587,19 @@ export default function SecuritySettingsPage() {
         setTfaMsg({ text: res.error.message || "Could not start 2FA setup.", ok: false });
         return;
       }
-      if (res.data?.totpURI) {
-        setTfaTotpUri(res.data.totpURI);
-        setTfaBackupCodes(res.data.backupCodes ?? []);
+      const enableData = res.data;
+      if (
+        enableData &&
+        typeof enableData === "object" &&
+        "totpURI" in enableData &&
+        typeof enableData.totpURI === "string"
+      ) {
+        const codes =
+          "backupCodes" in enableData && Array.isArray(enableData.backupCodes)
+            ? enableData.backupCodes
+            : [];
+        setTfaTotpUri(enableData.totpURI);
+        setTfaBackupCodes(codes);
         setTfaPassword("");
         setTfaVerifyCode("");
       }

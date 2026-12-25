@@ -10,6 +10,8 @@
  * Neither the plaintext master password nor raw key bytes are ever written to storage.
  */
 
+import { generateSecureId } from "@vaultr/core";
+
 const SESSION_KEY_PREFIX = "vaultr_session_";
 const IDB_NAME = "vaultr_session_keys";
 const IDB_STORE = "keys";
@@ -133,10 +135,7 @@ async function idbDeleteKeysForUser(uid: string): Promise<void> {
 /** Persist the non-extractable unlock CryptoKey for the current browser tab session. */
 export async function saveVaultSession(uid: string, cryptoKey: CryptoKey): Promise<void> {
   if (typeof window === "undefined") return;
-  const sessionId =
-    typeof window.crypto?.randomUUID === "function"
-      ? window.crypto.randomUUID()
-      : `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+  const sessionId = generateSecureId();
 
   await idbDeleteKeysForUser(uid);
   const saved = await idbPutKey(idbKey(uid, sessionId), cryptoKey);
