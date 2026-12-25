@@ -68,7 +68,56 @@ function clearCrossPageUsername() {
 
 // ─── Toast UI (Shadow DOM Isolated) ──────────────────────────────────────────
 
-function showInPageToast(messageHtml: string, durationMs = 3500) {
+type ToastPart = string | { text: string; code?: boolean; strong?: boolean };
+
+function createSvgElement(
+  width: number,
+  height: number,
+  viewBox: string,
+  paths: Array<{ d: string; fill?: string }>,
+  options?: { stroke?: string; strokeWidth?: string }
+): SVGSVGElement {
+  const svgNS = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(svgNS, "svg");
+  svg.setAttribute("width", String(width));
+  svg.setAttribute("height", String(height));
+  svg.setAttribute("viewBox", viewBox);
+  svg.setAttribute("fill", "none");
+  svg.style.display = "block";
+  svg.style.flexShrink = "0";
+  if (options?.stroke) {
+    svg.setAttribute("stroke", options.stroke);
+    svg.setAttribute("stroke-width", options.strokeWidth || "2");
+    svg.setAttribute("stroke-linecap", "round");
+    svg.setAttribute("stroke-linejoin", "round");
+  }
+  for (const p of paths) {
+    const pathEl = document.createElementNS(svgNS, "path");
+    pathEl.setAttribute("d", p.d);
+    if (p.fill) pathEl.setAttribute("fill", p.fill);
+    svg.appendChild(pathEl);
+  }
+  return svg;
+}
+
+function createShieldSvgIcon(): SVGSVGElement {
+  return createSvgElement(15, 15, "0 0 1000 1000", [
+    {
+      d: "M 61 148 L 500.5 976.6 L 779.8 589.8 L 779.8 351.1 L 725.1 310.5 L 291.5 311 L 394 462.9 L 339.8 447.3 L 539.6 782.7 L 507.3 827.6 L 275.4 403.3 L 326.2 419.4 Z",
+      fill: "#ffffff",
+    },
+    {
+      d: "M 500 433 C 472 433 449 456 449 484 C 449 504 460 521 477 530 L 469 604 L 531 604 L 523 530 C 540 521 551 504 551 484 C 551 456 528 433 500 433 Z",
+      fill: "#09090b",
+    },
+    {
+      d: "M 305 285 L 305 78 L 360 21 L 640 21 L 700 78 L 700 285 L 625 285 L 625 106 L 605 88 L 395 88 L 380 106 L 380 285 Z",
+      fill: "#ffffff",
+    },
+  ]);
+}
+
+function showInPageToast(parts: string | ToastPart[], durationMs = 3500) {
   const existing = document.getElementById("vaultr-toast-host");
   if (existing) existing.remove();
   if (activeToastTimeout) clearTimeout(activeToastTimeout);
@@ -86,7 +135,7 @@ function showInPageToast(messageHtml: string, durationMs = 3500) {
     transition: opacity 0.25s ease, transform 0.25s cubic-bezier(0.16, 1, 0.3, 1) !important;
   `;
 
-  const shadow = host.attachShadow({ mode: "open" });
+  const shadow = host.attachShadow({ mode: "closed" });
   const styleEl = document.createElement("style");
   styleEl.textContent = `
     .toast {
@@ -129,10 +178,31 @@ function showInPageToast(messageHtml: string, durationMs = 3500) {
 
   const toast = document.createElement("div");
   toast.className = "toast";
-  toast.innerHTML = `
-    <div class="badge">✓</div>
-    <span>${messageHtml}</span>
-  `;
+
+  const badge = document.createElement("div");
+  badge.className = "badge";
+  badge.textContent = "✓";
+  toast.appendChild(badge);
+
+  const messageEl = document.createElement("span");
+  const normalizedParts: ToastPart[] = Array.isArray(parts) ? parts : [parts];
+  for (const part of normalizedParts) {
+    if (typeof part === "string") {
+      messageEl.appendChild(document.createTextNode(part));
+    } else if (part.code) {
+      const codeEl = document.createElement("span");
+      codeEl.className = "code";
+      codeEl.textContent = part.text;
+      messageEl.appendChild(codeEl);
+    } else if (part.strong) {
+      const strongEl = document.createElement("strong");
+      strongEl.textContent = part.text;
+      messageEl.appendChild(strongEl);
+    } else {
+      messageEl.appendChild(document.createTextNode(part.text));
+    }
+  }
+  toast.appendChild(messageEl);
   shadow.appendChild(toast);
 
   const targetParent = document.body || document.documentElement;
@@ -275,13 +345,14 @@ function fillCredential(focusedField: HTMLInputElement, cred: AutofillCredential
     chrome.storage.local.get(["vaultr_autocopy_2fa", "autofill_submit"], (res) => {
       if (res?.vaultr_autocopy_2fa !== false && cred.totp) {
         try {
-          navigator.clipboard.writeText(cred.totp).then(() => {
-            showInPageToast(`2FA code copied: <span class="code">${cred.totp}</span>`);
+          const code = cred.totp;
+          navigator.clipboard.writeText(code).then(() => {
+            showInPageToast(["2FA code copied: ", { text: code, code: true }]);
           }).catch(() => {
-            showInPageToast(`2FA code: <span class="code">${cred.totp}</span>`);
+            showInPageToast(["2FA code: ", { text: code, code: true }]);
           });
         } catch {
-          showInPageToast(`2FA code: <span class="code">${cred.totp}</span>`);
+          showInPageToast(["2FA code: ", { text: cred.totp, code: true }]);
         }
       }
 
@@ -503,7 +574,7 @@ function showDropdown(inputEl: HTMLInputElement, credentials: AutofillCredential
     transition: opacity 0.18s ease, transform 0.18s cubic-bezier(0.16, 1, 0.3, 1);
   `;
 
-  const shadow = host.attachShadow({ mode: "open" });
+  const shadow = host.attachShadow({ mode: "closed" });
 
   const styleEl = document.createElement("style");
   styleEl.textContent = `
@@ -779,6 +850,7 @@ function showDropdown(inputEl: HTMLInputElement, credentials: AutofillCredential
     item.appendChild(meta);
 
     item.addEventListener("mousedown", (e) => {
+      if (!e.isTrusted) return;
       e.preventDefault();
       e.stopPropagation();
       fillCredential(inputEl, cred);
@@ -883,7 +955,7 @@ function fillTotpCode(target: HTMLInputElement, code: string) {
           nativeInputValueSetter(splitInputs[i], code[i]);
         }
         splitInputs[Math.min(code.length - 1, splitInputs.length - 1)].focus();
-        showInPageToast(`2FA code filled: <span class="code">${code}</span>`);
+        showInPageToast(["2FA code filled: ", { text: code, code: true }]);
         navigator.clipboard?.writeText(code).catch(() => {});
         return;
       }
@@ -893,7 +965,7 @@ function fillTotpCode(target: HTMLInputElement, code: string) {
   // Otherwise single input field
   nativeInputValueSetter(target, code);
   navigator.clipboard?.writeText(code).catch(() => {});
-  showInPageToast(`2FA code filled: <span class="code">${code}</span>`);
+  showInPageToast(["2FA code filled: ", { text: code, code: true }]);
 }
 
 function showOtpDropdown(inputEl: HTMLInputElement, credentials: AutofillCredential[]) {
@@ -924,7 +996,7 @@ function showOtpDropdown(inputEl: HTMLInputElement, credentials: AutofillCredent
     transition: opacity 0.18s ease, transform 0.18s cubic-bezier(0.16, 1, 0.3, 1);
   `;
 
-  const shadow = host.attachShadow({ mode: "open" });
+  const shadow = host.attachShadow({ mode: "closed" });
   const styleEl = document.createElement("style");
   styleEl.textContent = `
     * { box-sizing: border-box !important; margin: 0 !important; padding: 0 !important; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif !important; }
@@ -1004,18 +1076,35 @@ function showOtpDropdown(inputEl: HTMLInputElement, credentials: AutofillCredent
   withTotp.forEach((cred) => {
     const item = document.createElement("div");
     item.className = "item";
-    item.innerHTML = `
-      <div class="badge">🔑</div>
-      <div class="meta">
-        <div class="title">
-          <span>Fill 2FA</span>
-          <span class="code-pill">${cred.totp}</span>
-        </div>
-        <div class="sub">${cred.name}${cred.username ? ` · ${cred.username}` : ""}</div>
-      </div>
-    `;
+
+    const badgeEl = document.createElement("div");
+    badgeEl.className = "badge";
+    badgeEl.textContent = "🔑";
+
+    const metaEl = document.createElement("div");
+    metaEl.className = "meta";
+
+    const titleEl = document.createElement("div");
+    titleEl.className = "title";
+    const labelSpan = document.createElement("span");
+    labelSpan.textContent = "Fill 2FA";
+    const codeSpan = document.createElement("span");
+    codeSpan.className = "code-pill";
+    codeSpan.textContent = cred.totp || "";
+    titleEl.appendChild(labelSpan);
+    titleEl.appendChild(codeSpan);
+
+    const subEl = document.createElement("div");
+    subEl.className = "sub";
+    subEl.textContent = cred.username ? `${cred.name} · ${cred.username}` : cred.name;
+
+    metaEl.appendChild(titleEl);
+    metaEl.appendChild(subEl);
+    item.appendChild(badgeEl);
+    item.appendChild(metaEl);
 
     item.addEventListener("mousedown", (e) => {
+      if (!e.isTrusted) return;
       e.preventDefault();
       e.stopPropagation();
       if (cred.totp) {
@@ -1068,7 +1157,7 @@ function showLockedDropdown(inputEl: HTMLInputElement) {
     transition: opacity 0.18s ease, transform 0.18s cubic-bezier(0.16, 1, 0.3, 1);
   `;
 
-  const shadow = host.attachShadow({ mode: "open" });
+  const shadow = host.attachShadow({ mode: "closed" });
 
   const styleEl = document.createElement("style");
   styleEl.textContent = `
@@ -1290,10 +1379,22 @@ function showLockedDropdown(inputEl: HTMLInputElement) {
 
   const pill = document.createElement("div");
   pill.className = "unlock-btn-pill";
-  pill.innerHTML = `<span>Unlock</span><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14"></path><path d="m12 5 7 7-7 7"></path></svg>`;
+  const pillLabel = document.createElement("span");
+  pillLabel.textContent = "Unlock";
+  pill.appendChild(pillLabel);
+  pill.appendChild(
+    createSvgElement(
+      11,
+      11,
+      "0 0 24 24",
+      [{ d: "M5 12h14" }, { d: "m12 5 7 7-7 7" }],
+      { stroke: "currentColor", strokeWidth: "2.5" }
+    )
+  );
   item.appendChild(pill);
 
   item.addEventListener("mousedown", (e) => {
+    if (!e.isTrusted) return;
     e.preventDefault();
     e.stopPropagation();
     chrome.runtime.sendMessage({ type: "OPEN_POPOUT" }, () => {
@@ -1362,6 +1463,12 @@ document.addEventListener("focusin", (e) => {
 
 // Handle autofill, copy TOTP, and password fill messages
 chrome.runtime.onMessage.addListener((message) => {
+  if (message.type === "VAULT_LOCKED") {
+    removeDropdown();
+    removeSavePrompt();
+    clearCrossPageUsername();
+    return;
+  }
   if (message.type === "VAULT_UNLOCKED") {
     const activeEl = document.activeElement as HTMLInputElement | null;
     const target =
@@ -1400,7 +1507,7 @@ chrome.runtime.onMessage.addListener((message) => {
     if (anchor) {
       anchor.focus();
       fillCredential(anchor, cred);
-      showInPageToast(`Autofilled credentials for <span class="code">${cred.name}</span>`);
+      showInPageToast(["Autofilled credentials for ", { text: cred.name || "Vaultr", code: true }]);
     }
   } else if (message.type === "TRIGGER_AUTOFILL" && message.credential) {
     const cred: AutofillCredential = message.credential;
@@ -1418,12 +1525,12 @@ chrome.runtime.onMessage.addListener((message) => {
   } else if (message.type === "COPY_TOTP_CLIPBOARD" && message.totp) {
     try {
       navigator.clipboard.writeText(message.totp).then(() => {
-        showInPageToast(`2FA code copied: <span class="code">${message.totp}</span>`);
+        showInPageToast(["2FA code copied: ", { text: message.totp, code: true }]);
       }).catch(() => {
-        showInPageToast(`2FA code: <span class="code">${message.totp}</span>`);
+        showInPageToast(["2FA code: ", { text: message.totp, code: true }]);
       });
     } catch {
-      showInPageToast(`2FA code: <span class="code">${message.totp}</span>`);
+      showInPageToast(["2FA code: ", { text: message.totp, code: true }]);
     }
   } else if (message.type === "FILL_GENERATED_PASSWORD" && message.password) {
     const activeEl = document.activeElement as HTMLInputElement | null;
@@ -1491,7 +1598,7 @@ function showSaveOrUpdatePrompt(opts: {
     transition: opacity 0.2s ease, transform 0.2s cubic-bezier(0.16, 1, 0.3, 1);
   `;
 
-  const shadow = host.attachShadow({ mode: "open" });
+  const shadow = host.attachShadow({ mode: "closed" });
   const styleEl = document.createElement("style");
   styleEl.textContent = `
     * { box-sizing: border-box; margin: 0; padding: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
@@ -1613,32 +1720,82 @@ function showSaveOrUpdatePrompt(opts: {
   card.className = "card";
 
   const isSave = opts.mode === "save";
-  card.innerHTML = `
-    <div class="header">
-      <div class="brand">
-        <div class="logo-box">
-          ${VAULTR_SHIELD_ICON_SVG}
-        </div>
-        <span class="brand-title">VaultR</span>
-        <span class="chip">Password</span>
-      </div>
-      <button class="close-btn" title="Dismiss" aria-label="Dismiss">✕</button>
-    </div>
-    <div class="title">${isSave ? "Save password to VaultR?" : "Update password in VaultR?"}</div>
-    <div class="sub">
-      ${
-        isSave
-          ? `Save login for <strong>${opts.domain}</strong>${opts.username ? ` (${opts.username})` : ""}?`
-          : `Update saved password for <strong>${opts.username || opts.itemName || opts.domain}</strong>?`
-      }
-    </div>
-    <div class="actions">
-      <button class="btn-primary">${isSave ? "Save Password" : "Update Password"}</button>
-      <button class="btn-ghost">Not now</button>
-    </div>
-  `;
 
-  card.querySelector(".btn-primary")?.addEventListener("click", () => {
+  const header = document.createElement("div");
+  header.className = "header";
+
+  const brand = document.createElement("div");
+  brand.className = "brand";
+
+  const logoBox = document.createElement("div");
+  logoBox.className = "logo-box";
+  logoBox.appendChild(createShieldSvgIcon());
+
+  const brandTitle = document.createElement("span");
+  brandTitle.className = "brand-title";
+  brandTitle.textContent = "VaultR";
+
+  const chip = document.createElement("span");
+  chip.className = "chip";
+  chip.textContent = "Password";
+
+  brand.appendChild(logoBox);
+  brand.appendChild(brandTitle);
+  brand.appendChild(chip);
+
+  const closeBtn = document.createElement("button");
+  closeBtn.className = "close-btn";
+  closeBtn.title = "Dismiss";
+  closeBtn.setAttribute("aria-label", "Dismiss");
+  closeBtn.textContent = "✕";
+
+  header.appendChild(brand);
+  header.appendChild(closeBtn);
+
+  const titleEl = document.createElement("div");
+  titleEl.className = "title";
+  titleEl.textContent = isSave ? "Save password to VaultR?" : "Update password in VaultR?";
+
+  const subEl = document.createElement("div");
+  subEl.className = "sub";
+  if (isSave) {
+    subEl.appendChild(document.createTextNode("Save login for "));
+    const domainStrong = document.createElement("strong");
+    domainStrong.textContent = opts.domain;
+    subEl.appendChild(domainStrong);
+    if (opts.username) {
+      subEl.appendChild(document.createTextNode(` (${opts.username})`));
+    }
+    subEl.appendChild(document.createTextNode("?"));
+  } else {
+    subEl.appendChild(document.createTextNode("Update saved password for "));
+    const targetStrong = document.createElement("strong");
+    targetStrong.textContent = opts.username || opts.itemName || opts.domain;
+    subEl.appendChild(targetStrong);
+    subEl.appendChild(document.createTextNode("?"));
+  }
+
+  const actionsEl = document.createElement("div");
+  actionsEl.className = "actions";
+
+  const primaryBtn = document.createElement("button");
+  primaryBtn.className = "btn-primary";
+  primaryBtn.textContent = isSave ? "Save Password" : "Update Password";
+
+  const ghostBtn = document.createElement("button");
+  ghostBtn.className = "btn-ghost";
+  ghostBtn.textContent = "Not now";
+
+  actionsEl.appendChild(primaryBtn);
+  actionsEl.appendChild(ghostBtn);
+
+  card.appendChild(header);
+  card.appendChild(titleEl);
+  card.appendChild(subEl);
+  card.appendChild(actionsEl);
+
+  primaryBtn.addEventListener("click", (e) => {
+    if (!e.isTrusted) return;
     removeSavePrompt();
     if (isSave) {
       chrome.runtime.sendMessage(
@@ -1650,7 +1807,7 @@ function showSaveOrUpdatePrompt(opts: {
         },
         (res) => {
           if (res?.success) {
-            showInPageToast(`Password saved to VaultR for <strong>${opts.domain}</strong>`);
+            showInPageToast(["Password saved to VaultR for ", { text: opts.domain, strong: true }]);
           }
         }
       );
@@ -1663,7 +1820,7 @@ function showSaveOrUpdatePrompt(opts: {
         },
         (res) => {
           if (res?.success) {
-            showInPageToast(`Password updated in VaultR for <strong>${opts.username || opts.domain}</strong>`);
+            showInPageToast(["Password updated in VaultR for ", { text: opts.username || opts.domain, strong: true }]);
           }
         }
       );
@@ -1671,8 +1828,8 @@ function showSaveOrUpdatePrompt(opts: {
   });
 
   const handleDismiss = () => removeSavePrompt();
-  card.querySelector(".btn-ghost")?.addEventListener("click", handleDismiss);
-  card.querySelector(".close-btn")?.addEventListener("click", handleDismiss);
+  ghostBtn.addEventListener("click", handleDismiss);
+  closeBtn.addEventListener("click", handleDismiss);
 
   shadow.appendChild(card);
   document.body.appendChild(host);
@@ -1835,299 +1992,9 @@ function setupFormSubmitInterceptor() {
 setupFormSubmitInterceptor();
 
 
-// ─── WebAuthn Passkey Interceptor Bridge ───────────────────────────────────────
-
-let activePasskeyPrompt: HTMLElement | null = null;
-
-function removePasskeyPrompt(immediate = false) {
-  const existing = document.getElementById("vaultr-passkey-prompt-host");
-  if (existing) {
-    if (immediate) {
-      existing.remove();
-    } else {
-      existing.style.opacity = "0";
-      existing.style.transform = "translateY(-8px)";
-      setTimeout(() => existing.remove(), 200);
-    }
-  }
-  if (activePasskeyPrompt && activePasskeyPrompt !== existing) {
-    try { activePasskeyPrompt.remove(); } catch {}
-  }
-  activePasskeyPrompt = null;
-}
-
-function showPasskeyPrompt(opts: {
-  mode: "create" | "get";
-  rpId: string;
-  username?: string;
-  onConfirm: () => void;
-  onCancel: () => void;
-  onUseBrowser?: () => void;
-}) {
-  removePasskeyPrompt(true);
-
-  const host = document.createElement("div");
-  host.id = "vaultr-passkey-prompt-host";
-  host.style.cssText = `
-    position: fixed !important;
-    top: 16px !important;
-    right: 16px !important;
-    width: 350px !important;
-    z-index: 2147483647 !important;
-    pointer-events: auto !important;
-    opacity: 0;
-    transform: translateY(-8px);
-    transition: opacity 0.2s ease, transform 0.2s cubic-bezier(0.16, 1, 0.3, 1);
-  `;
-
-  const shadow = host.attachShadow({ mode: "open" });
-  const styleEl = document.createElement("style");
-  styleEl.textContent = `
-    * { box-sizing: border-box; margin: 0; padding: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
-    .card {
-      background: #09090b;
-      border: 1px solid rgba(255, 255, 255, 0.14);
-      border-radius: 16px;
-      box-shadow: 0 24px 48px -12px rgba(0, 0, 0, 0.9), 0 0 0 1px rgba(255, 255, 255, 0.05);
-      padding: 14px 16px;
-      color: #f4f4f5;
-    }
-    .header {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      margin-bottom: 12px;
-    }
-    .brand {
-      display: flex;
-      align-items: center;
-      gap: 8px;
-    }
-    .logo-box {
-      width: 24px;
-      height: 24px;
-      background: #09090b;
-      border: 1px solid rgba(255, 255, 255, 0.18);
-      border-radius: 6px;
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      flex-shrink: 0;
-      box-shadow: 0 2px 4px rgba(0, 0, 0, 0.4);
-    }
-    .brand-title {
-      font-size: 13px;
-      font-weight: 700;
-      color: #ffffff;
-      letter-spacing: -0.2px;
-    }
-    .chip {
-      font-size: 9px;
-      font-weight: 700;
-      color: #38bdf8;
-      background: rgba(56, 189, 248, 0.12);
-      border: 1px solid rgba(56, 189, 248, 0.25);
-      padding: 1.5px 5px;
-      border-radius: 4px;
-      letter-spacing: 0.5px;
-      text-transform: uppercase;
-    }
-    .close-btn {
-      width: 24px;
-      height: 24px;
-      background: none;
-      border: none;
-      border-radius: 6px;
-      color: #71717a;
-      cursor: pointer;
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      font-size: 14px;
-      transition: background 0.15s, color 0.15s;
-    }
-    .close-btn:hover { background: rgba(255, 255, 255, 0.08); color: #f4f4f5; }
-    .title {
-      font-size: 14px;
-      font-weight: 600;
-      color: #ffffff;
-      margin-bottom: 10px;
-    }
-    .account-card {
-      background: #141417;
-      border: 1px solid rgba(255, 255, 255, 0.08);
-      border-radius: 12px;
-      padding: 10px 12px;
-      display: flex;
-      align-items: center;
-      gap: 12px;
-      margin-bottom: 12px;
-    }
-    .account-icon {
-      width: 32px;
-      height: 32px;
-      border-radius: 8px;
-      background: #1c1c21;
-      border: 1px solid rgba(255, 255, 255, 0.06);
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      flex-shrink: 0;
-      overflow: hidden;
-    }
-    .account-icon img {
-      width: 20px;
-      height: 20px;
-      border-radius: 4px;
-    }
-    .account-meta {
-      min-width: 0;
-      flex: 1;
-    }
-    .account-rp {
-      font-size: 13px;
-      font-weight: 600;
-      color: #f4f4f5;
-      overflow: hidden;
-      text-overflow: ellipsis;
-      white-space: nowrap;
-    }
-    .account-user {
-      font-size: 12px;
-      color: #a1a1aa;
-      overflow: hidden;
-      text-overflow: ellipsis;
-      white-space: nowrap;
-      margin-top: 1px;
-    }
-    .security-note {
-      display: flex;
-      align-items: center;
-      gap: 6px;
-      font-size: 11px;
-      color: #71717a;
-      margin-bottom: 14px;
-    }
-    .security-note svg {
-      flex-shrink: 0;
-    }
-    .actions {
-      display: flex;
-      gap: 8px;
-    }
-    .btn-primary {
-      flex: 1;
-      height: 36px;
-      background: #f4f4f5;
-      color: #09090b;
-      border: none;
-      border-radius: 9px;
-      font-size: 12.5px;
-      font-weight: 600;
-      cursor: pointer;
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      gap: 6px;
-      transition: background 0.15s, transform 0.05s;
-    }
-    .btn-primary:hover { background: #ffffff; }
-    .btn-primary:active { transform: scale(0.99); }
-    .btn-ghost {
-      height: 36px;
-      padding: 0 12px;
-      background: #18181b;
-      color: #a1a1aa;
-      border: 1px solid rgba(255, 255, 255, 0.09);
-      border-radius: 9px;
-      font-size: 12px;
-      font-weight: 500;
-      cursor: pointer;
-      transition: all 0.15s;
-    }
-    .btn-ghost:hover { color: #f4f4f5; border-color: rgba(255, 255, 255, 0.22); background: #202024; }
-  `;
-
-  shadow.appendChild(styleEl);
-
-  const card = document.createElement("div");
-  card.className = "card";
-
-  const isCreate = opts.mode === "create";
-  const userDisplay = opts.username || (isCreate ? "New Passkey" : "Saved Passkey");
-
-  card.innerHTML = `
-    <div class="header">
-      <div class="brand">
-        <div class="logo-box">
-          ${VAULTR_SHIELD_ICON_SVG}
-        </div>
-        <span class="brand-title">VaultR</span>
-        <span class="chip">Passkey</span>
-      </div>
-      <button class="close-btn" title="Dismiss" aria-label="Dismiss">✕</button>
-    </div>
-    <div class="title">${isCreate ? "Save Passkey to VaultR" : "Sign In with Passkey"}</div>
-    <div class="account-card">
-      <div class="account-icon">
-        <img src="https://www.google.com/s2/favicons?domain=${encodeURIComponent(opts.rpId)}&sz=64" alt="" onerror="this.style.display='none';this.nextElementSibling.style.display='flex';" />
-        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#71717a" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="display:none;"><circle cx="12" cy="12" r="10"/><path d="M12 2a14.5 14.5 0 0 0 0 20 14.5 14.5 0 0 0 0-20"/><path d="M2 12h20"/></svg>
-      </div>
-      <div class="account-meta">
-        <div class="account-rp">${opts.rpId}</div>
-        <div class="account-user">${userDisplay}</div>
-      </div>
-    </div>
-    <div class="security-note">
-      <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="#22c55e" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
-        <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>
-        <path d="m9 12 2 2 4-4"/>
-      </svg>
-      <span>End-to-end encrypted in your vault</span>
-    </div>
-    <div class="actions">
-      <button class="btn-primary">
-        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="m21 2-2 2m-1.5 1.5L10 13a5 5 0 1 0 4 4l7.5-7.5M15.5 7.5l3 3"/></svg>
-        <span>${isCreate ? "Save Passkey" : "Sign In"}</span>
-      </button>
-      <button class="btn-ghost">Use Browser</button>
-    </div>
-  `;
-
-  card.querySelector(".btn-primary")?.addEventListener("click", () => {
-    removePasskeyPrompt();
-    opts.onConfirm();
-  });
-
-  const handleDismiss = () => {
-    removePasskeyPrompt();
-    opts.onCancel();
-  };
-
-  const handleUseBrowser = () => {
-    removePasskeyPrompt();
-    if (opts.onUseBrowser) {
-      opts.onUseBrowser();
-    } else {
-      opts.onCancel();
-    }
-  };
-
-  card.querySelector(".btn-ghost")?.addEventListener("click", handleUseBrowser);
-  card.querySelector(".close-btn")?.addEventListener("click", handleDismiss);
-
-  shadow.appendChild(card);
-  const targetParent = document.body || document.documentElement;
-  if (targetParent) {
-    targetParent.appendChild(host);
-  }
-  activePasskeyPrompt = host;
-
-  requestAnimationFrame(() => {
-    host.style.opacity = "1";
-    host.style.transform = "translateY(0)";
-  });
-}
+// ─── WebAuthn Passkey Interceptor Bridge (Isolated World) ───────────────────────
+// Relays requests to the background service worker, which derives the trusted origin
+// and RP from browser sender metadata and prompts for approval inside extension-owned UI.
 
 window.addEventListener("message", (event) => {
   if (event.source !== window || !event.data || event.data.source !== "VAULTR_WEBAUTHN_PAGE") {
@@ -2135,194 +2002,86 @@ window.addEventListener("message", (event) => {
   }
 
   const { action, reqId, payload } = event.data;
+  if (!reqId || typeof reqId !== "string") return;
 
   if (action === "ABORT") {
-    removePasskeyPrompt(true);
+    chrome.runtime.sendMessage({ type: "CANCEL_PASSKEY_REQUEST", reqId }, () => {
+      void chrome.runtime.lastError;
+    });
     return;
   }
 
-  chrome.runtime.sendMessage({ type: "CHECK_PASSKEY_AVAILABLE" }, (status) => {
-    if (chrome.runtime.lastError || !status?.enabled) {
-      window.postMessage({ source: "VAULTR_WEBAUTHN_CONTENT", reqId, handled: false }, "*");
-      return;
-    }
-
-    if (!status.isUnlocked) {
-      // Vault is locked — tell the interceptor so it can throw NotAllowedError
-      // Show toast so user knows to unlock VaultR
-      if (action === "GET") {
-        showInPageToast(
-          `<span style="color:#f59e0b;font-weight:700">&#128274;</span> <span>Unlock VaultR to sign in with your passkey.</span>`,
-          6000
+  if (action === "CREATE") {
+    chrome.runtime.sendMessage({ type: "REQUEST_PASSKEY_CREATE", reqId, payload }, (res) => {
+      if (chrome.runtime.lastError || !res) {
+        window.postMessage(
+          {
+            source: "VAULTR_WEBAUTHN_CONTENT",
+            reqId,
+            handled: false,
+            fallbackToBrowser: true,
+          },
+          "*"
         );
-      } else if (action === "CREATE") {
-        showInPageToast(
-          `<span style="color:#f59e0b;font-weight:700">&#128274;</span> <span>Unlock VaultR to save your passkey.</span>`,
-          6000
-        );
+        return;
       }
-      window.postMessage({ source: "VAULTR_WEBAUTHN_CONTENT", reqId, handled: false, error: "locked" }, "*");
-      return;
-    }
 
-    if (action === "CREATE") {
-      const rpId = payload.rp?.id || window.location.hostname;
-      const username = payload.user?.name || payload.user?.displayName;
+      if (res.userConfirmed && !res.handled && res.error) {
+        showInPageToast(["Passkey creation failed: ", { text: res.error, strong: true }], 6000);
+      } else if (res.locked) {
+        showInPageToast("VaultR is locked — continuing with browser passkey.", 5000);
+      }
 
-      showPasskeyPrompt({
-        mode: "create",
-        rpId,
-        username,
-        onConfirm: () => {
-          // Pre-flight check to wake service worker and ensure vault session is unlocked
-          chrome.runtime.sendMessage({ type: "CHECK_PASSKEY_AVAILABLE" }, (checkRes) => {
-            if (chrome.runtime.lastError || !checkRes?.isUnlocked) {
-              showInPageToast(
-                `<span style="color:#ef4444;font-weight:700">✕</span> <span>Vault is locked. Unlock VaultR to create passkey.</span>`,
-                6000
-              );
-              window.postMessage(
-                {
-                  source: "VAULTR_WEBAUTHN_CONTENT",
-                  reqId,
-                  handled: false,
-                  userConfirmed: false,
-                  error: "Vault is locked",
-                },
-                "*"
-              );
-              return;
-            }
-
-            chrome.runtime.sendMessage({ type: "WEBAUTHN_CREATE", payload }, (res) => {
-              if (chrome.runtime.lastError || !res) {
-                window.postMessage(
-                  {
-                    source: "VAULTR_WEBAUTHN_CONTENT",
-                    reqId,
-                    handled: false,
-                    userConfirmed: true,
-                    error: chrome.runtime.lastError?.message || "Failed to create passkey in VaultR",
-                  },
-                  "*"
-                );
-                return;
-              }
-              window.postMessage(
-                {
-                  source: "VAULTR_WEBAUTHN_CONTENT",
-                  reqId,
-                  handled: res.handled ?? true,
-                  userConfirmed: true,
-                  credential: res.credential,
-                  error: res.error,
-                },
-                "*"
-              );
-            });
-          });
+      window.postMessage(
+        {
+          source: "VAULTR_WEBAUTHN_CONTENT",
+          reqId,
+          handled: Boolean(res.handled),
+          userConfirmed: Boolean(res.userConfirmed),
+          useBrowser: Boolean(res.useBrowser),
+          fallbackToBrowser: Boolean(res.fallbackToBrowser),
+          cancelled: Boolean(res.cancelled),
+          credential: res.credential,
+          error: res.error,
         },
-        onUseBrowser: () => {
-          window.postMessage({ source: "VAULTR_WEBAUTHN_CONTENT", reqId, handled: false, useBrowser: true }, "*");
-        },
-        onCancel: () => {
-          window.postMessage({ source: "VAULTR_WEBAUTHN_CONTENT", reqId, handled: false, error: "Passkey creation cancelled by user" }, "*");
-        },
-      });
-    } else if (action === "GET") {
-      const rpId = payload.rpId || window.location.hostname;
-
-      chrome.runtime.sendMessage(
-        { type: "GET_PASSKEYS_FOR_RP", rpId, allowCredentials: payload.allowCredentials },
-        (res) => {
-          if (chrome.runtime.lastError || !res?.passkeys || res.passkeys.length === 0) {
-            // No passkeys in VaultR vault for this RP — inform user instead of silently
-            // falling back to browser native (which would trigger Windows Hello popup).
-            showInPageToast(
-              `<span style="color:#f59e0b;font-weight:700">&#128275;</span> <span>No VaultR passkey found for <strong>${rpId}</strong>. Please register a passkey first.</span>`,
-              7000
-            );
-            window.postMessage({ source: "VAULTR_WEBAUTHN_CONTENT", reqId, handled: false, error: "No passkey found" }, "*");
-            return;
-          }
-
-          const passkey = res.passkeys[0];
-          showPasskeyPrompt({
-            mode: "get",
-            rpId,
-            username: passkey.username,
-            onConfirm: () => {
-              // Pre-flight check to wake service worker and ensure vault session is unlocked
-              chrome.runtime.sendMessage({ type: "CHECK_PASSKEY_AVAILABLE" }, (checkRes) => {
-                if (chrome.runtime.lastError || !checkRes?.isUnlocked) {
-                  showInPageToast(
-                    `<span style="color:#ef4444;font-weight:700">✕</span> <span>Vault is locked. Unlock VaultR to sign in with passkey.</span>`,
-                    6000
-                  );
-                  window.postMessage(
-                    {
-                      source: "VAULTR_WEBAUTHN_CONTENT",
-                      reqId,
-                      handled: false,
-                      userConfirmed: false,
-                      error: "Vault is locked",
-                    },
-                    "*"
-                  );
-                  return;
-                }
-
-                chrome.runtime.sendMessage(
-                  {
-                    type: "WEBAUTHN_GET",
-                    payload: {
-                      ...payload,
-                      selectedItemId: passkey.id,
-                      selectedCredentialId: passkey.credentialId,
-                    },
-                  },
-                  (getRes) => {
-                    if (chrome.runtime.lastError || !getRes || !getRes.handled || !getRes.credential) {
-                      const errMsg = getRes?.error || chrome.runtime.lastError?.message || "Passkey sign-in failed";
-                      showInPageToast(
-                        `<span style="color:#ef4444;font-weight:700">✕</span> <span>${errMsg}</span>`,
-                        6000
-                      );
-                      window.postMessage(
-                        {
-                          source: "VAULTR_WEBAUTHN_CONTENT",
-                          reqId,
-                          handled: false,
-                          userConfirmed: true,
-                          error: errMsg,
-                        },
-                        "*"
-                      );
-                      return;
-                    }
-                    window.postMessage(
-                      {
-                        source: "VAULTR_WEBAUTHN_CONTENT",
-                        reqId,
-                        handled: true,
-                        userConfirmed: true,
-                        credential: getRes.credential,
-                      },
-                      "*"
-                    );
-                  }
-                );
-              });
-            },
-            onUseBrowser: () => {
-              window.postMessage({ source: "VAULTR_WEBAUTHN_CONTENT", reqId, handled: false, useBrowser: true }, "*");
-            },
-            onCancel: () => {
-              window.postMessage({ source: "VAULTR_WEBAUTHN_CONTENT", reqId, handled: false, error: "Passkey sign-in cancelled by user" }, "*");
-            },
-          });
-        }
+        "*"
       );
-    }
-  });
+    });
+  } else if (action === "GET") {
+    chrome.runtime.sendMessage({ type: "REQUEST_PASSKEY_GET", reqId, payload }, (res) => {
+      if (chrome.runtime.lastError || !res) {
+        window.postMessage(
+          {
+            source: "VAULTR_WEBAUTHN_CONTENT",
+            reqId,
+            handled: false,
+            fallbackToBrowser: true,
+          },
+          "*"
+        );
+        return;
+      }
+
+      if (res.userConfirmed && !res.handled && res.error) {
+        showInPageToast(["Passkey sign-in failed: ", { text: res.error, strong: true }], 6000);
+      } else if (res.locked) {
+        showInPageToast("VaultR is locked — continuing with browser passkey.", 5000);
+      }
+
+      window.postMessage(
+        {
+          source: "VAULTR_WEBAUTHN_CONTENT",
+          reqId,
+          handled: Boolean(res.handled),
+          userConfirmed: Boolean(res.userConfirmed),
+          useBrowser: Boolean(res.useBrowser),
+          fallbackToBrowser: Boolean(res.fallbackToBrowser),
+          cancelled: Boolean(res.cancelled),
+          credential: res.credential,
+          error: res.error,
+        },
+        "*"
+      );
+    });
+  }
 });
