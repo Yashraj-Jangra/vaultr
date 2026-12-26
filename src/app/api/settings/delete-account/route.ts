@@ -6,8 +6,7 @@ import { db } from "@/db";
 import { user as userTable, vaultItems, userProfiles } from "@/db/schema";
 import { eq } from "drizzle-orm";
 import { safeError } from "@/lib/safeError";
-import { deleteAvatar } from "@/lib/storage";
-import { purgeUserAttachmentsOrThrow, StoragePurgeError } from "@/lib/purgeUserStorage";
+import { purgeUserAttachmentsOrThrow, purgeUserAvatarOrThrow, StoragePurgeError } from "@/lib/purgeUserStorage";
 
 export async function POST(req: NextRequest) {
   try {
@@ -23,14 +22,14 @@ export async function POST(req: NextRequest) {
           .where(eq(userProfiles.userId, user.id))
           .for("update");
 
+        await Promise.all([
+          purgeUserAvatarOrThrow(user.id),
+          purgeUserAttachmentsOrThrow(user.id),
+        ]);
+
         await tx.delete(vaultItems).where(eq(vaultItems.userId, user.id));
         await tx.delete(userProfiles).where(eq(userProfiles.userId, user.id));
         await tx.delete(userTable).where(eq(userTable.id, user.id));
-
-        await Promise.all([
-          deleteAvatar(user.id),
-          purgeUserAttachmentsOrThrow(user.id),
-        ]);
       });
     } catch (txErr) {
       if (txErr instanceof StoragePurgeError) {

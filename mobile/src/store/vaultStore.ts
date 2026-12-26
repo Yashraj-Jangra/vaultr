@@ -1386,7 +1386,7 @@ async function ingestPendingLogins(knownLoginSignatures?: Set<string>): Promise<
     const capturedAccountId = accountUser?.id ?? null;
 
     try {
-      const pending = await getPendingLogins();
+      const pending = await getPendingLogins(capturedAccountId ?? "");
       if (!pending || pending.length === 0) return;
 
       const acknowledgedIds: string[] = [];
@@ -1452,7 +1452,7 @@ async function ingestPendingLogins(knownLoginSignatures?: Set<string>): Promise<
         finalState.isUnlocked &&
         (finalState.accountUser?.id ?? null) === capturedAccountId
       ) {
-        await acknowledgePendingLogins(acknowledgedIds);
+        await acknowledgePendingLogins(acknowledgedIds, capturedAccountId ?? "");
       }
     } catch (err) {
       console.warn("[VaultStore] Failed to ingest pending logins:", err);

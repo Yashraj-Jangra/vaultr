@@ -298,9 +298,9 @@ class VaultrAutofillModule(private val reactContext: ReactApplicationContext) :
     }
 
     @ReactMethod
-    fun getPendingLogins(promise: Promise) {
+    fun getPendingLogins(ownerUserId: String, promise: Promise) {
         try {
-            val pending = AutofillCredentialStore.getPendingLogins(reactContext)
+            val pending = AutofillCredentialStore.getPendingLogins(reactContext, ownerUserId)
             val array = Arguments.createArray()
             for (item in pending) {
                 val map = Arguments.createMap().apply {
@@ -319,14 +319,14 @@ class VaultrAutofillModule(private val reactContext: ReactApplicationContext) :
     }
 
     @ReactMethod
-    fun acknowledgePendingLogins(ids: ReadableArray, promise: Promise) {
+    fun acknowledgePendingLogins(ids: ReadableArray, ownerUserId: String, promise: Promise) {
         try {
             val idList = mutableListOf<String>()
             for (i in 0 until ids.size()) {
                 val id = ids.getString(i)
                 if (!id.isNullOrBlank()) idList.add(id)
             }
-            AutofillCredentialStore.acknowledgePendingLogins(idList, reactContext)
+            AutofillCredentialStore.acknowledgePendingLogins(idList, reactContext, ownerUserId)
             promise.resolve(true)
         } catch (e: Exception) {
             promise.reject("ACK_PENDING_LOGINS_ERROR", e.message, e)

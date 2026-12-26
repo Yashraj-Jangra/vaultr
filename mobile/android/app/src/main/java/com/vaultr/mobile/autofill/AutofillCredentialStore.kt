@@ -30,6 +30,7 @@ object AutofillCredentialStore {
     private const val TAG = "VaultrAutofillStore"
     private const val LEGACY_PREFS_NAME = "vaultr_autofill_secure_cache"
     private const val PREFS_NAME = "vaultr_autofill_encrypted_cache"
+    private const val PENDING_QUEUES_PREFS_NAME = "vaultr_autofill_pending_queues"
     private const val KEY_CREDENTIALS = "cached_credentials_json"
     private const val KEY_PENDING_PASSKEYS = "vaultr_pending_passkeys_json"
     private const val KEY_PENDING_LOGINS = "vaultr_pending_logins_json"
@@ -38,6 +39,7 @@ object AutofillCredentialStore {
     private const val KEY_OWNER_USER_ID = "vaultr_autofill_owner_user_id"
     private const val KEY_PENDING_PASSKEYS_OWNER = "vaultr_pending_passkeys_owner"
     private const val KEY_PENDING_PASSKEYS_BY_OWNER = "vaultr_pending_passkeys_by_owner_json"
+    private const val KEY_PENDING_LOGINS_BY_OWNER = "vaultr_pending_logins_by_owner_json"
     private const val DEFAULT_TIMEOUT_MS = 5 * 60 * 1000L // 5 minutes default
     private const val IMMEDIATE_HANDOFF_MAX_MS = 30 * 1000L // bounded single-flow handoff window for 0-min lock
 
@@ -61,6 +63,8 @@ object AutofillCredentialStore {
 
     @Volatile
     private var cachedEncryptedPrefs: SharedPreferences? = null
+    @Volatile
+    private var cachedPendingPrefs: SharedPreferences? = null
 
     // In-memory cache for ultra-fast matching
     @Volatile
@@ -297,26 +301,34 @@ object AutofillCredentialStore {
         lastUnlockedAt = 0L
         try {
             val prefs = getPrefs(context)
-            // Preserve owner-scoped pending passkey queues across sign-out; drop only credentials, session, pending logins, and unowned legacy entries
-            val queues = readPendingPasskeyQueues(prefs)
-            if (queues.has("")) {
-                queues.remove("")
+            val departingOwner = (prefs.getString(KEY_OWNER_USER_ID, "") ?: "").trim()
+
+            // Preserve owner-scoped pending passkey queues across sign-out; drop only departing owner's pending logins and unowned legacy entries
+            val pendingPrefs = getPendingPrefs(context)
+            val passkeyQueues = readOwnerQueueMap(prefs, pendingPrefs, KEY_PENDING_PASSKEYS_BY_OWNER, KEY_PENDING_PASSKEYS, KEY_PENDING_PASSKEYS_OWNER)
+            passkeyQueues.remove("")
+            val loginQueues = readOwnerQueueMap(prefs, pendingPrefs, KEY_PENDING_LOGINS_BY_OWNER, KEY_PENDING_LOGINS, null)
+            loginQueues.remove("")
+            if (departingOwner.isNotBlank()) {
+                loginQueues.remove(departingOwner)
             }
-            val editor = prefs.edit()
+
+            val pendingEditor = pendingPrefs.edit()
+            if (passkeyQueues.length() == 0) pendingEditor.remove(KEY_PENDING_PASSKEYS_BY_OWNER) else pendingEditor.putString(KEY_PENDING_PASSKEYS_BY_OWNER, passkeyQueues.toString())
+            if (loginQueues.length() == 0) pendingEditor.remove(KEY_PENDING_LOGINS_BY_OWNER) else pendingEditor.putString(KEY_PENDING_LOGINS_BY_OWNER, loginQueues.toString())
+            pendingEditor.commit()
+
+            prefs.edit()
                 .remove(KEY_CREDENTIALS)
                 .remove(KEY_UNLOCKED_AT)
                 .remove(KEY_PENDING_LOGINS)
                 .remove(KEY_OWNER_USER_ID)
                 .remove(KEY_PENDING_PASSKEYS)
                 .remove(KEY_PENDING_PASSKEYS_OWNER)
-            if (queues.length() == 0) {
-                editor.remove(KEY_PENDING_PASSKEYS_BY_OWNER)
-            } else {
-                editor.putString(KEY_PENDING_PASSKEYS_BY_OWNER, queues.toString())
-            }
-            editor.commit()
+                .remove(KEY_PENDING_PASSKEYS_BY_OWNER)
+                .commit()
             wipeLegacyPlaintextPrefs(context)
-            Log.d(TAG, "Wiped autofill credential store, active session, and pending logins")
+            Log.d(TAG, "Wiped autofill credential store, active session, and departing pending logins")
         } catch (e: Exception) {
             Log.e(TAG, "Failed to clear credentials", e)
         }
@@ -654,19 +666,28 @@ object AutofillCredentialStore {
         savePendingPasskey(newItem, context)
     }
 
-    private fun readPendingPasskeyQueues(prefs: SharedPreferences): JSONObject {
-        val rawMap = prefs.getString(KEY_PENDING_PASSKEYS_BY_OWNER, null)
+    private fun readOwnerQueueMap(
+        cachePrefs: SharedPreferences,
+        pendingPrefs: SharedPreferences,
+        mapKey: String,
+        legacyListKey: String,
+        legacyOwnerKey: String?
+    ): JSONObject {
+        val rawMap = pendingPrefs.getString(mapKey, null) ?: cachePrefs.getString(mapKey, null)
         val queues = if (!rawMap.isNullOrBlank()) {
             try { JSONObject(rawMap) } catch (_: Exception) { JSONObject() }
         } else {
             JSONObject()
         }
 
-        // Transparently fold any legacy single-list entry into the owner map without losing items
-        val legacyRaw = prefs.getString(KEY_PENDING_PASSKEYS, null)
+        val legacyRaw = cachePrefs.getString(legacyListKey, null)
         if (!legacyRaw.isNullOrBlank()) {
-            val legacyOwner = (prefs.getString(KEY_PENDING_PASSKEYS_OWNER, "") ?: "").trim()
-            val existingArr = queues.optJSONArray(legacyOwner) ?: JSONArray()
+            val fallbackOwner = if (legacyOwnerKey != null) {
+                (cachePrefs.getString(legacyOwnerKey, "") ?: "").trim()
+            } else {
+                (cachePrefs.getString(KEY_OWNER_USER_ID, "") ?: "").trim()
+            }
+            val existingArr = queues.optJSONArray(fallbackOwner) ?: JSONArray()
             val existingItems = if (existingArr.length() > 0) parseJson(existingArr.toString()).toMutableList() else mutableListOf()
             for (legacyItem in parseJson(legacyRaw)) {
                 val norm = normalizeCredentialId(legacyItem.passkeyCredentialId)
@@ -676,17 +697,26 @@ object AutofillCredentialStore {
                 if (!dup) existingItems.add(legacyItem)
             }
             if (existingItems.isNotEmpty()) {
-                queues.put(legacyOwner, JSONArray(serializeToJson(existingItems)))
+                queues.put(fallbackOwner, JSONArray(serializeToJson(existingItems)))
             }
         }
         return queues
     }
 
+    private fun resolveActiveOwner(cachePrefs: SharedPreferences, expectedOwnerUserId: String?): String {
+        return expectedOwnerUserId?.trim()?.takeIf { it.isNotBlank() }
+            ?: cachePrefs.getString(KEY_OWNER_USER_ID, "")?.trim()?.takeIf { it.isNotBlank() }
+            ?: ""
+    }
+
     fun savePendingPasskey(item: AutofillItem, context: Context) {
         try {
-            val prefs = getPrefs(context)
-            val ownerId = (prefs.getString(KEY_OWNER_USER_ID, "") ?: "").trim()
-            val queues = readPendingPasskeyQueues(prefs)
+            val cachePrefs = getPrefs(context)
+            val pendingPrefs = getPendingPrefs(context)
+            val ownerId = (cachePrefs.getString(KEY_OWNER_USER_ID, "") ?: "").trim()
+            val queues = readOwnerQueueMap(
+                cachePrefs, pendingPrefs, KEY_PENDING_PASSKEYS_BY_OWNER, KEY_PENDING_PASSKEYS, KEY_PENDING_PASSKEYS_OWNER
+            )
             val ownerArr = queues.optJSONArray(ownerId)
             val pending = if (ownerArr != null && ownerArr.length() > 0) {
                 parseJson(ownerArr.toString()).toMutableList()
@@ -705,10 +735,11 @@ object AutofillCredentialStore {
             }
 
             queues.put(ownerId, JSONArray(serializeToJson(pending)))
-            prefs.edit()
-                .putString(KEY_PENDING_PASSKEYS_BY_OWNER, queues.toString())
+            pendingPrefs.edit().putString(KEY_PENDING_PASSKEYS_BY_OWNER, queues.toString()).commit()
+            cachePrefs.edit()
                 .remove(KEY_PENDING_PASSKEYS)
                 .remove(KEY_PENDING_PASSKEYS_OWNER)
+                .remove(KEY_PENDING_PASSKEYS_BY_OWNER)
                 .commit()
             Log.d(TAG, "Queued pending passkey for owner='$ownerId': ${item.username} (${item.passkeyRpId})")
         } catch (e: Exception) {
@@ -718,14 +749,15 @@ object AutofillCredentialStore {
 
     fun getPendingPasskeys(context: Context, expectedOwnerUserId: String? = null): List<AutofillItem> {
         return try {
-            val prefs = getPrefs(context)
-            val activeOwner = expectedOwnerUserId?.trim()?.takeIf { it.isNotBlank() }
-                ?: prefs.getString(KEY_OWNER_USER_ID, "")?.trim()?.takeIf { it.isNotBlank() }
-                ?: ""
+            val cachePrefs = getPrefs(context)
+            val pendingPrefs = getPendingPrefs(context)
+            val activeOwner = resolveActiveOwner(cachePrefs, expectedOwnerUserId)
             if (activeOwner.isBlank()) {
                 return emptyList()
             }
-            val queues = readPendingPasskeyQueues(prefs)
+            val queues = readOwnerQueueMap(
+                cachePrefs, pendingPrefs, KEY_PENDING_PASSKEYS_BY_OWNER, KEY_PENDING_PASSKEYS, KEY_PENDING_PASSKEYS_OWNER
+            )
             val ownerArr = queues.optJSONArray(activeOwner)
             if (ownerArr != null && ownerArr.length() > 0) parseJson(ownerArr.toString()) else emptyList()
         } catch (e: Exception) {
@@ -736,13 +768,14 @@ object AutofillCredentialStore {
 
     fun acknowledgePendingPasskeys(ids: List<String>, context: Context, expectedOwnerUserId: String? = null) {
         try {
-            val prefs = getPrefs(context)
-            val activeOwner = expectedOwnerUserId?.trim()?.takeIf { it.isNotBlank() }
-                ?: prefs.getString(KEY_OWNER_USER_ID, "")?.trim()?.takeIf { it.isNotBlank() }
-                ?: ""
+            val cachePrefs = getPrefs(context)
+            val pendingPrefs = getPendingPrefs(context)
+            val activeOwner = resolveActiveOwner(cachePrefs, expectedOwnerUserId)
             if (activeOwner.isBlank()) return
 
-            val queues = readPendingPasskeyQueues(prefs)
+            val queues = readOwnerQueueMap(
+                cachePrefs, pendingPrefs, KEY_PENDING_PASSKEYS_BY_OWNER, KEY_PENDING_PASSKEYS, KEY_PENDING_PASSKEYS_OWNER
+            )
             val ownerArr = queues.optJSONArray(activeOwner) ?: return
             val pending = if (ownerArr.length() > 0) parseJson(ownerArr.toString()).toMutableList() else return
             val idSet = ids.toSet()
@@ -754,15 +787,19 @@ object AutofillCredentialStore {
                 queues.put(activeOwner, JSONArray(serializeToJson(remaining)))
             }
 
-            val editor = prefs.edit()
+            val pEditor = pendingPrefs.edit()
+            if (queues.length() == 0) {
+                pEditor.remove(KEY_PENDING_PASSKEYS_BY_OWNER)
+            } else {
+                pEditor.putString(KEY_PENDING_PASSKEYS_BY_OWNER, queues.toString())
+            }
+            pEditor.commit()
+
+            cachePrefs.edit()
                 .remove(KEY_PENDING_PASSKEYS)
                 .remove(KEY_PENDING_PASSKEYS_OWNER)
-            if (queues.length() == 0) {
-                editor.remove(KEY_PENDING_PASSKEYS_BY_OWNER)
-            } else {
-                editor.putString(KEY_PENDING_PASSKEYS_BY_OWNER, queues.toString())
-            }
-            editor.commit()
+                .remove(KEY_PENDING_PASSKEYS_BY_OWNER)
+                .commit()
             Log.d(TAG, "Acknowledged ${ids.size} pending passkey(s) for owner='$activeOwner', ${remaining.size} remaining")
         } catch (e: Exception) {
             Log.e(TAG, "Failed to acknowledge pending passkeys", e)
@@ -771,9 +808,24 @@ object AutofillCredentialStore {
 
     fun savePendingLogin(item: AutofillItem, context: Context): Boolean {
         return try {
-            val prefs = getPrefs(context)
-            val raw = prefs.getString(KEY_PENDING_LOGINS, null)
-            val pending = (if (!raw.isNullOrBlank()) parseJson(raw) else emptyList()).toMutableList()
+            val cachePrefs = getPrefs(context)
+            val ownerId = (cachePrefs.getString(KEY_OWNER_USER_ID, "") ?: "").trim()
+            if (isVaultLocked() || ownerId.isBlank()) {
+                Log.w(TAG, "Refusing to capture pending login without an unlocked owning vault session")
+                return false
+            }
+
+            val pendingPrefs = getPendingPrefs(context)
+            val queues = readOwnerQueueMap(
+                cachePrefs, pendingPrefs, KEY_PENDING_LOGINS_BY_OWNER, KEY_PENDING_LOGINS, null
+            )
+            val ownerArr = queues.optJSONArray(ownerId)
+            val pending = if (ownerArr != null && ownerArr.length() > 0) {
+                parseJson(ownerArr.toString()).toMutableList()
+            } else {
+                mutableListOf()
+            }
+
             val idx = pending.indexOfFirst {
                 (it.domain ?: "").equals(item.domain ?: "", ignoreCase = true) &&
                 it.username == item.username
@@ -783,28 +835,28 @@ object AutofillCredentialStore {
             } else {
                 pending.add(item)
             }
-            val savedPending = prefs.edit().putString(KEY_PENDING_LOGINS, serializeToJson(pending)).commit()
+            queues.put(ownerId, JSONArray(serializeToJson(pending)))
+            val savedPending = pendingPrefs.edit().putString(KEY_PENDING_LOGINS_BY_OWNER, queues.toString()).commit()
             if (!savedPending) {
                 Log.e(TAG, "Failed to commit pending login to EncryptedSharedPreferences")
                 return false
             }
+            cachePrefs.edit().remove(KEY_PENDING_LOGINS).commit()
 
             // Also make available in active cache immediately when unlocked
-            if (!isVaultLocked()) {
-                val mutable = cachedItems.toMutableList()
-                val cacheIdx = mutable.indexOfFirst {
-                    (it.domain ?: "").equals(item.domain ?: "", ignoreCase = true) &&
-                    it.username == item.username
-                }
-                if (cacheIdx != -1) {
-                    mutable[cacheIdx] = mutable[cacheIdx].copy(password = item.password)
-                } else {
-                    mutable.add(item)
-                }
-                cachedItems = mutable
-                prefs.edit().putString(KEY_CREDENTIALS, serializeToJson(mutable)).commit()
+            val mutable = cachedItems.toMutableList()
+            val cacheIdx = mutable.indexOfFirst {
+                (it.domain ?: "").equals(item.domain ?: "", ignoreCase = true) &&
+                it.username == item.username
             }
-            Log.d(TAG, "Queued pending login for sync: ${item.username} on ${item.domain}")
+            if (cacheIdx != -1) {
+                mutable[cacheIdx] = mutable[cacheIdx].copy(password = item.password)
+            } else {
+                mutable.add(item)
+            }
+            cachedItems = mutable
+            cachePrefs.edit().putString(KEY_CREDENTIALS, serializeToJson(mutable)).commit()
+            Log.d(TAG, "Queued pending login for owner='$ownerId': ${item.username} on ${item.domain}")
             true
         } catch (e: Exception) {
             Log.e(TAG, "Failed to queue pending login", e)
@@ -812,28 +864,52 @@ object AutofillCredentialStore {
         }
     }
 
-    fun getPendingLogins(context: Context): List<AutofillItem> {
+    fun getPendingLogins(context: Context, expectedOwnerUserId: String? = null): List<AutofillItem> {
         return try {
-            val raw = getPrefs(context).getString(KEY_PENDING_LOGINS, null)
-            if (!raw.isNullOrBlank()) parseJson(raw) else emptyList()
+            val cachePrefs = getPrefs(context)
+            val pendingPrefs = getPendingPrefs(context)
+            val activeOwner = resolveActiveOwner(cachePrefs, expectedOwnerUserId)
+            if (activeOwner.isBlank()) {
+                return emptyList()
+            }
+            val queues = readOwnerQueueMap(
+                cachePrefs, pendingPrefs, KEY_PENDING_LOGINS_BY_OWNER, KEY_PENDING_LOGINS, null
+            )
+            val ownerArr = queues.optJSONArray(activeOwner)
+            if (ownerArr != null && ownerArr.length() > 0) parseJson(ownerArr.toString()) else emptyList()
         } catch (e: Exception) {
             Log.e(TAG, "Failed to get pending logins", e)
             emptyList()
         }
     }
 
-    fun acknowledgePendingLogins(ids: List<String>, context: Context) {
+    fun acknowledgePendingLogins(ids: List<String>, context: Context, expectedOwnerUserId: String? = null) {
         try {
-            val prefs = getPrefs(context)
-            val raw = prefs.getString(KEY_PENDING_LOGINS, null) ?: return
-            val pending = parseJson(raw).toMutableList()
+            val cachePrefs = getPrefs(context)
+            val pendingPrefs = getPendingPrefs(context)
+            val activeOwner = resolveActiveOwner(cachePrefs, expectedOwnerUserId)
+            if (activeOwner.isBlank()) return
+
+            val queues = readOwnerQueueMap(
+                cachePrefs, pendingPrefs, KEY_PENDING_LOGINS_BY_OWNER, KEY_PENDING_LOGINS, null
+            )
+            val ownerArr = queues.optJSONArray(activeOwner) ?: return
+            val pending = if (ownerArr.length() > 0) parseJson(ownerArr.toString()).toMutableList() else return
             val idSet = ids.toSet()
             val remaining = pending.filterNot { idSet.contains(it.id) }
             if (remaining.isEmpty()) {
-                prefs.edit().remove(KEY_PENDING_LOGINS).apply()
+                queues.remove(activeOwner)
             } else {
-                prefs.edit().putString(KEY_PENDING_LOGINS, serializeToJson(remaining)).apply()
+                queues.put(activeOwner, JSONArray(serializeToJson(remaining)))
             }
+            val editor = pendingPrefs.edit()
+            if (queues.length() == 0) {
+                editor.remove(KEY_PENDING_LOGINS_BY_OWNER)
+            } else {
+                editor.putString(KEY_PENDING_LOGINS_BY_OWNER, queues.toString())
+            }
+            editor.commit()
+            cachePrefs.edit().remove(KEY_PENDING_LOGINS).commit()
         } catch (e: Exception) {
             Log.e(TAG, "Failed to acknowledge pending logins", e)
         }
@@ -979,6 +1055,24 @@ object AutofillCredentialStore {
                 appCtx.getSharedPreferences(LEGACY_PREFS_NAME, Context.MODE_PRIVATE).edit().clear().commit()
             }
         } catch (_: Exception) {}
+    }
+
+    private fun getPendingPrefs(context: Context): SharedPreferences {
+        cachedPendingPrefs?.let { return it }
+        synchronized(this) {
+            cachedPendingPrefs?.let { return it }
+            val appCtx = context.applicationContext
+            val masterKey = MasterKey.Builder(appCtx)
+                .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
+                .build()
+            return EncryptedSharedPreferences.create(
+                appCtx,
+                PENDING_QUEUES_PREFS_NAME,
+                masterKey,
+                EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
+                EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM
+            ).also { cachedPendingPrefs = it }
+        }
     }
 
     private fun getPrefs(context: Context): SharedPreferences {

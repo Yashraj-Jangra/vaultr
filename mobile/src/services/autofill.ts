@@ -205,10 +205,10 @@ export async function acknowledgePendingPasskeys(ids: string[], ownerUserId: str
 }
 
 /** Fetch logins captured via Android Autofill SaveInfo awaiting vault encryption & cloud sync. */
-export async function getPendingLogins(): Promise<AutofillDataset[]> {
+export async function getPendingLogins(ownerUserId: string = ""): Promise<AutofillDataset[]> {
   if (Platform.OS !== "android" || !VaultrAutofillModule?.getPendingLogins) return [];
   try {
-    return await VaultrAutofillModule.getPendingLogins();
+    return await VaultrAutofillModule.getPendingLogins(ownerUserId);
   } catch (err) {
     console.warn("[Autofill] Failed to get pending logins:", err);
     return [];
@@ -216,10 +216,10 @@ export async function getPendingLogins(): Promise<AutofillDataset[]> {
 }
 
 /** Acknowledge that pending logins have been successfully encrypted and saved to the vault. */
-export async function acknowledgePendingLogins(ids: string[]): Promise<boolean> {
+export async function acknowledgePendingLogins(ids: string[], ownerUserId: string = ""): Promise<boolean> {
   if (Platform.OS !== "android" || !VaultrAutofillModule?.acknowledgePendingLogins || ids.length === 0) return true;
   try {
-    return await VaultrAutofillModule.acknowledgePendingLogins(ids);
+    return await VaultrAutofillModule.acknowledgePendingLogins(ids, ownerUserId);
   } catch (err) {
     console.warn("[Autofill] Failed to acknowledge pending logins:", err);
     return false;
