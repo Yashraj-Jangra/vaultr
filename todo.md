@@ -1,6 +1,10 @@
-## Current Session: Security Hardening Phases 1–6 Merged to `dev` (2026-12-26) · Branch: `dev`
+## Current Session: Security Hardening Phases 1–6 & Edge Extension Store Icon Fix (2026-12-26) · Branch: `dev`
 
 ### ✅ What Was Done
+- **Microsoft Edge Add-ons / Light-Theme Extension Icons Fixed**:
+  - Replaced white-on-transparent `vaultr-lock-dark-transparent-{16,32,48,128}.png` with crisp dark `#09090b` rounded squircle badge icons (`vaultr-lock-dark-solid-{16,32,48,128}.png`) in both `public/icons/` and `extension/icons/` so extension icons remain visible against Edge Add-ons' white background as well as light/dark browser toolbars and extension pages.
+  - Updated `extension/manifest.json` (`icons` and `action.default_icon`) and `extension/src/popup/PasskeyApprovalScreen.tsx` to reference `icons/vaultr-lock-dark-solid-*.png`.
+  - Generated `extension/store-assets/edge-store-logo-300.png` (300×300 PNG) for Microsoft Edge Partner Center Store Listing and rebuilt `extension/vaultr-extension.zip` via `npm run package --prefix extension` (`4/4` extension tests pass, extension & root `tsc --noEmit` pass).
 - **Phase 1 — Core Domain & ReDoS Hardening (`sec/core-domain-redos-tests`, PR #100 merged -> `dev`)**:
   - Addressed `#93` (CodeRabbit #6 — URL path `[db]` intranet host spoofing via bracket regex) and `#95` (CodeRabbit #4 — incomplete PSL multi-tenant autofill leak across hosting suffixes).
   - Hardened domain parsing/matching in `packages/core/src/domain.ts`, Password/TOTP URI parsing, and ReDoS-safe pattern checks (`#25`, `#26`, `#29`, `#32`, `#49`, `#50`).
@@ -21,6 +25,7 @@
   - **CodeRabbit PR #105 Hardening (`8653fc3`, `7600e31`)**: Resolved all 29 initial findings and 8 follow-up review catches; verified `@vaultr/core` (`30/30` tests), Extension (`4/4` tests), root/mobile/extension `tsc --noEmit`, extension Webpack build, CodeQL, TruffleHog, and Dependency Review green.
 
 ### 🔜 What's Planned Next
+- Upload the rebuilt `extension/vaultr-extension.zip` and `extension/store-assets/edge-store-logo-300.png` (300×300 Store Logo) in Microsoft Edge Partner Center so the public Add-ons marketplace listing reflects the dark badge logo.
 - Remaining deferred backlog items (Phase 7): `#54`–`#58`, `#60`, `#61` (pre-existing ESLint cleanup across legacy files).
 - Review and merge open Dependabot dependency PRs targeting `dev` (`#64`–`#67`, `#69`, `#72`, `#74`–`#80`, `#82`–`#89`).
 - When ready, ask the user before bumping version (`0.2.14` -> `0.3.0`) and opening the `dev -> main` release PR (using `Closes #<num>` to auto-close resolved issues on merge).
