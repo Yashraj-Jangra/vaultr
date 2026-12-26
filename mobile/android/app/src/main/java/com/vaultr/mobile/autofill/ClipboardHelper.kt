@@ -122,7 +122,6 @@ object ClipboardHelper {
             // Compare ClipDescription.timestamp without reading clipboard contents (avoids Android 12+ paste toast)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && expectedTimestamp > 0L) {
                 if (!clipboard.hasPrimaryClip()) {
-                    clearPendingState(appContext)
                     return
                 }
                 val description = clipboard.primaryClipDescription

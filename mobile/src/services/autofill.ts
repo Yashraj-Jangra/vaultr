@@ -107,11 +107,15 @@ export function openAccessibilitySettings(): void {
 }
 
 /** Sync decrypted credentials with Android Autofill Service native store. */
-export async function syncAutofillCredentials(logins: AutofillDataset[], timeoutMinutes: number = 5): Promise<void> {
+export async function syncAutofillCredentials(
+  logins: AutofillDataset[],
+  timeoutMinutes: number = 5,
+  ownerUserId: string = ""
+): Promise<void> {
   if (Platform.OS !== "android" || !VaultrAutofillModule) return;
   try {
     const jsonString = JSON.stringify(logins);
-    const count = await VaultrAutofillModule.syncCredentials(jsonString, timeoutMinutes);
+    const count = await VaultrAutofillModule.syncCredentials(jsonString, timeoutMinutes, ownerUserId);
     console.log(`[Android Autofill] Indexed ${count} credentials into native store (timeout: ${timeoutMinutes}m).`);
   } catch (err) {
     console.error("[Android Autofill] Failed to sync credentials to native store:", err);

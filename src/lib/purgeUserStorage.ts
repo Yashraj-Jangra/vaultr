@@ -1,7 +1,12 @@
+import {
+  ListObjectsV2Command,
+  DeleteObjectCommand,
+  type ListObjectsV2CommandOutput,
+} from "@aws-sdk/client-s3";
 import { db } from "@/db";
 import { vaultAttachments } from "@/db/schema";
 import { eq } from "drizzle-orm";
-import { deleteAllUserAttachments } from "@/lib/storage";
+import { s3, ATTACHMENTS_BUCKET } from "@/lib/storage";
 
 function isNoSuchBucketError(err: unknown): boolean {
   if (!err || typeof err !== "object") return false;
@@ -10,8 +15,8 @@ function isNoSuchBucketError(err: unknown): boolean {
 }
 
 /**
- * Purges all encrypted S3 attachments for a user and fails fast when storage cannot
- * be cleared for existing attachments, preserving DB state/schedules for safe retry.
+ * Paginates through all S3/MinIO objects under a user's attachments prefix (`>1000` keys safe)
+ * and deletes each page, failing fast when storage cannot be cleared for existing attachments.
  */
 export async function purgeUserAttachmentsOrThrow(userId: string): Promise<void> {
   const existing = await db
@@ -20,8 +25,30 @@ export async function purgeUserAttachmentsOrThrow(userId: string): Promise<void>
     .where(eq(vaultAttachments.userId, userId))
     .limit(1);
 
+  const prefix = `${userId}/`;
+  let continuationToken: string | undefined = undefined;
+
   try {
-    await deleteAllUserAttachments(userId);
+    do {
+      const listed: ListObjectsV2CommandOutput = await s3.send(
+        new ListObjectsV2Command({
+          Bucket: ATTACHMENTS_BUCKET,
+          Prefix: prefix,
+          ContinuationToken: continuationToken,
+        })
+      );
+
+      const keys = (listed.Contents ?? []).map((obj) => obj.Key).filter(Boolean) as string[];
+      if (keys.length > 0) {
+        await Promise.all(
+          keys.map((key) =>
+            s3.send(new DeleteObjectCommand({ Bucket: ATTACHMENTS_BUCKET, Key: key }))
+          )
+        );
+      }
+
+      continuationToken = listed.IsTruncated ? listed.NextContinuationToken : undefined;
+    } while (continuationToken);
   } catch (err) {
     if (existing.length === 0 && isNoSuchBucketError(err)) {
       return;

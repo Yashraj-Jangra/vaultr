@@ -364,12 +364,16 @@ object StructureParser {
             }
         }
 
-        // Check input type flags
+        // Check exact class + variation masks so email/filter bits never overlap password variations
         val inputType = node.inputType
-        val isPassType = (inputType and InputType.TYPE_TEXT_VARIATION_PASSWORD) != 0 ||
-                (inputType and InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD) != 0 ||
-                (inputType and InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD) != 0 ||
-                (inputType and InputType.TYPE_NUMBER_VARIATION_PASSWORD) != 0
+        val inputClass = inputType and InputType.TYPE_MASK_CLASS
+        val inputVariation = inputType and InputType.TYPE_MASK_VARIATION
+        val isPassType = (inputClass == InputType.TYPE_CLASS_TEXT && (
+            inputVariation == InputType.TYPE_TEXT_VARIATION_PASSWORD ||
+            inputVariation == InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD ||
+            inputVariation == InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
+        )) || (inputClass == InputType.TYPE_CLASS_NUMBER &&
+            inputVariation == InputType.TYPE_NUMBER_VARIATION_PASSWORD)
 
         if (isPassType) return true
 
@@ -404,10 +408,14 @@ object StructureParser {
             }
         }
 
-        // Check input type flags
+        // Check exact class + variation mask for email username fields
         val inputType = node.inputType
-        val isEmailType = (inputType and InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS) != 0 ||
-                (inputType and InputType.TYPE_TEXT_VARIATION_WEB_EMAIL_ADDRESS) != 0
+        val inputClass = inputType and InputType.TYPE_MASK_CLASS
+        val inputVariation = inputType and InputType.TYPE_MASK_VARIATION
+        val isEmailType = inputClass == InputType.TYPE_CLASS_TEXT && (
+            inputVariation == InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS ||
+            inputVariation == InputType.TYPE_TEXT_VARIATION_WEB_EMAIL_ADDRESS
+        )
 
         if (isEmailType) return true
 

@@ -716,11 +716,15 @@ export const useVaultStore = create<VaultState>((set, get) => ({
   },
 
   createItem: async (params) => {
-    const { cryptoKey, isOnline, accountUser } = get();
-    if (!cryptoKey) throw new Error("Vault is locked");
+    const { cryptoKey, isOnline, accountUser, isUnlocked } = get();
+    if (!cryptoKey || !isUnlocked) throw new Error("Vault is locked");
     if (!isOnline) {
       throw new Error("Internet connection is required to create items.");
     }
+
+    const opGen = syncSessionGen;
+    const opUserId = accountUser?.id ?? null;
+    const opApi = getApiClient();
 
     const encryptedBlob = await encrypt(cryptoKey, JSON.stringify(params.unencryptedPayload));
     const payload: NewVaultItemPayload = {
@@ -734,13 +738,22 @@ export const useVaultStore = create<VaultState>((set, get) => ({
       tags: params.tags || [],
     };
 
-    const api = getApiClient();
-    const createdItem = await api.createItem(payload);
+    if (opGen !== syncSessionGen || !get().isUnlocked || (get().accountUser?.id ?? null) !== opUserId) {
+      throw new Error("Vault session changed before creating item.");
+    }
+
+    const createdItem = await opApi.createItem(payload);
+    if (opGen !== syncSessionGen || !get().isUnlocked || (get().accountUser?.id ?? null) !== opUserId) {
+      return createdItem;
+    }
+
     const updatedItems = [createdItem, ...get().items.filter((i) => i.id !== createdItem.id)];
     set({ items: updatedItems });
-    await cacheVaultItems(updatedItems, accountUser?.id);
+    await cacheVaultItems(updatedItems, opUserId ?? undefined);
     setTimeout(() => {
-      syncAutofillStore();
+      if (opGen === syncSessionGen && get().isUnlocked && (get().accountUser?.id ?? null) === opUserId) {
+        syncAutofillStore();
+      }
     }, 0);
     return createdItem;
   },
@@ -1261,8 +1274,11 @@ export const useVaultStore = create<VaultState>((set, get) => ({
 
 /** Ingests any passkeys created externally via Android Credential Manager, encrypts them, and saves to vault. */
 async function ingestPendingPasskeys(knownCredIds?: Set<string>) {
-  const { cryptoKey, isOnline } = useVaultStore.getState();
-  if (!cryptoKey || !isOnline) return;
+  const { cryptoKey, isOnline, isUnlocked, accountUser } = useVaultStore.getState();
+  if (!cryptoKey || !isUnlocked || !isOnline) return;
+
+  const capturedGen = syncSessionGen;
+  const capturedAccountId = accountUser?.id ?? null;
 
   try {
     const pending = await getPendingPasskeys();
@@ -1271,6 +1287,15 @@ async function ingestPendingPasskeys(knownCredIds?: Set<string>) {
     const acknowledgedIds: string[] = [];
 
     for (const p of pending) {
+      const liveState = useVaultStore.getState();
+      if (
+        capturedGen !== syncSessionGen ||
+        !liveState.isUnlocked ||
+        (liveState.accountUser?.id ?? null) !== capturedAccountId
+      ) {
+        return;
+      }
+
       if (!p.passkeyCredentialId) continue;
       const targetIdNorm = p.passkeyCredentialId.trim().replace(/=+$/, "").replace(/-/g, "+").replace(/_/g, "/");
       const alreadyInVault = knownCredIds?.has(targetIdNorm);
@@ -1302,7 +1327,14 @@ async function ingestPendingPasskeys(knownCredIds?: Set<string>) {
             tags: ["passkey"],
             unencryptedPayload: payload,
           });
-          if (created && created.id) {
+          const afterState = useVaultStore.getState();
+          if (
+            capturedGen === syncSessionGen &&
+            afterState.isUnlocked &&
+            (afterState.accountUser?.id ?? null) === capturedAccountId &&
+            created &&
+            created.id
+          ) {
             acknowledgedIds.push(p.id);
             if (p.passkeyCredentialId) acknowledgedIds.push(p.passkeyCredentialId);
             knownCredIds?.add(targetIdNorm);
@@ -1317,7 +1349,13 @@ async function ingestPendingPasskeys(knownCredIds?: Set<string>) {
       }
     }
 
-    if (acknowledgedIds.length > 0) {
+    const finalState = useVaultStore.getState();
+    if (
+      acknowledgedIds.length > 0 &&
+      capturedGen === syncSessionGen &&
+      finalState.isUnlocked &&
+      (finalState.accountUser?.id ?? null) === capturedAccountId
+    ) {
       await acknowledgePendingPasskeys(acknowledgedIds);
     }
   } catch (err) {
@@ -1341,8 +1379,11 @@ async function ingestPendingLogins(knownLoginSignatures?: Set<string>): Promise<
   }
 
   const run = async () => {
-    const { cryptoKey, isOnline } = useVaultStore.getState();
-    if (!cryptoKey || !isOnline) return;
+    const { cryptoKey, isOnline, isUnlocked, accountUser } = useVaultStore.getState();
+    if (!cryptoKey || !isUnlocked || !isOnline) return;
+
+    const capturedGen = syncSessionGen;
+    const capturedAccountId = accountUser?.id ?? null;
 
     try {
       const pending = await getPendingLogins();
@@ -1351,6 +1392,15 @@ async function ingestPendingLogins(knownLoginSignatures?: Set<string>): Promise<
       const acknowledgedIds: string[] = [];
 
       for (const entry of pending) {
+        const liveState = useVaultStore.getState();
+        if (
+          capturedGen !== syncSessionGen ||
+          !liveState.isUnlocked ||
+          (liveState.accountUser?.id ?? null) !== capturedAccountId
+        ) {
+          return;
+        }
+
         if (!entry.password) continue;
         const sig = buildLoginSignature(entry.domain, entry.username, entry.password);
 
@@ -1379,7 +1429,14 @@ async function ingestPendingLogins(knownLoginSignatures?: Set<string>): Promise<
               url,
             },
           });
-          if (created && created.id) {
+          const afterState = useVaultStore.getState();
+          if (
+            capturedGen === syncSessionGen &&
+            afterState.isUnlocked &&
+            (afterState.accountUser?.id ?? null) === capturedAccountId &&
+            created &&
+            created.id
+          ) {
             acknowledgedIds.push(entry.id);
             knownLoginSignatures?.add(sig);
           }
@@ -1388,7 +1445,13 @@ async function ingestPendingLogins(knownLoginSignatures?: Set<string>): Promise<
         }
       }
 
-      if (acknowledgedIds.length > 0) {
+      const finalState = useVaultStore.getState();
+      if (
+        acknowledgedIds.length > 0 &&
+        capturedGen === syncSessionGen &&
+        finalState.isUnlocked &&
+        (finalState.accountUser?.id ?? null) === capturedAccountId
+      ) {
         await acknowledgePendingLogins(acknowledgedIds);
       }
     } catch (err) {
@@ -1487,7 +1550,7 @@ async function syncAutofillStore() {
     return;
   }
 
-  await syncAutofillCredentials(datasets, timeoutMinutes);
+  await syncAutofillCredentials(datasets, timeoutMinutes, latestState.accountUser?.id ?? "");
 }
 
 

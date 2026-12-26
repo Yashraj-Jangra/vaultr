@@ -291,7 +291,14 @@ export function FolderSelect({
                   <button
                     key={opt.name}
                     type="button"
-                    onClick={() => { createOpRef.current += 1; onChange(opt.name); setOpen(false); setSearch(""); }}
+                    onClick={() => {
+                      createOpRef.current += 1;
+                      setCreating(false);
+                      setNewFolderName("");
+                      onChange(opt.name);
+                      setOpen(false);
+                      setSearch("");
+                    }}
                     className={`w-full flex items-center justify-between py-1.5 pr-3 text-left transition-colors cursor-pointer ${
                       isSelected
                         ? "bg-neutral-800 text-neutral-100 font-medium"

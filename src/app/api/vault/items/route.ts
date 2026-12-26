@@ -11,7 +11,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { verifyUserToken } from "@/lib/auth/verifyUser";
 import { db } from "@/db";
 import { vaultItems, configStats, userProfiles } from "@/db/schema";
-import { desc, eq, sql } from "drizzle-orm";
+import { desc, eq, and, sql } from "drizzle-orm";
 import { z } from "zod";
 
 // ── Validation schema ──────────────────────────────────────────────────────────
@@ -109,6 +109,8 @@ export async function DELETE(req: NextRequest) {
       );
     }
 
+    const expectedSchedule = profile.scheduledDeleteAt;
+
     // Cooldown elapsed — perform wipe
     // 1. Purge all encrypted attachments from S3 first; preserve schedule & vault rows if storage fails
     const { purgeUserAttachmentsOrThrow } = await import("@/lib/purgeUserStorage");
@@ -122,14 +124,33 @@ export async function DELETE(req: NextRequest) {
       );
     }
 
-    // 2. Atomically delete all vault items and clear scheduledDeleteAt & storageUsedBytes
-    await db.transaction(async (tx) => {
-      await tx.delete(vaultItems).where(eq(vaultItems.userId, user.id));
-      await tx
+    // 2. Atomically verify the authorizing schedule was not canceled/replaced before deleting items
+    const wiped = await db.transaction(async (tx) => {
+      const [clearedProfile] = await tx
         .update(userProfiles)
         .set({ scheduledDeleteAt: null, storageUsedBytes: 0 })
-        .where(eq(userProfiles.userId, user.id));
+        .where(
+          and(
+            eq(userProfiles.userId, user.id),
+            eq(userProfiles.scheduledDeleteAt, expectedSchedule)
+          )
+        )
+        .returning({ userId: userProfiles.userId });
+
+      if (!clearedProfile) {
+        return false;
+      }
+
+      await tx.delete(vaultItems).where(eq(vaultItems.userId, user.id));
+      return true;
     });
+
+    if (!wiped) {
+      return NextResponse.json(
+        { error: "Vault deletion schedule was canceled or updated; wipe aborted." },
+        { status: 409 }
+      );
+    }
 
     return NextResponse.json({ success: true });
   } catch (err) {

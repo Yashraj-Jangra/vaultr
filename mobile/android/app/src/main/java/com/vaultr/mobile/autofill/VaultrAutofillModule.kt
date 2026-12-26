@@ -165,14 +165,14 @@ class VaultrAutofillModule(private val reactContext: ReactApplicationContext) :
     }
 
     @ReactMethod
-    fun syncCredentials(jsonString: String, timeoutMinutes: Double, promise: Promise) {
+    fun syncCredentials(jsonString: String, timeoutMinutes: Double, ownerUserId: String, promise: Promise) {
         try {
             val timeoutMs = when {
                 timeoutMinutes < 0.0 -> -1L
                 timeoutMinutes == 0.0 -> 0L
                 else -> (timeoutMinutes * 60 * 1000).toLong()
             }
-            AutofillCredentialStore.syncCredentials(reactContext, jsonString, timeoutMs)
+            AutofillCredentialStore.syncCredentials(reactContext, jsonString, timeoutMs, ownerUserId)
             val count = AutofillCredentialStore.getCount()
             val intent = Intent(ACTION_AUTOFILL_UNLOCKED).apply {
                 setPackage(reactContext.packageName)

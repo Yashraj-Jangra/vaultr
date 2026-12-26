@@ -55,6 +55,7 @@ export async function copyToClipboardWithAutoClear(text: string): Promise<void> 
       try {
         // Verify clipboard still holds what VaultR copied so newer external copies survive
         const currentClipboard = await Clipboard.getStringAsync();
+        if (copySequence !== currentSeq) return;
         if (currentClipboard === text) {
           await Clipboard.setStringAsync("");
         }

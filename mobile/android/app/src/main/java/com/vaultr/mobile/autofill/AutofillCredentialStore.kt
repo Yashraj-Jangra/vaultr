@@ -35,6 +35,8 @@ object AutofillCredentialStore {
     private const val KEY_PENDING_LOGINS = "vaultr_pending_logins_json"
     private const val KEY_UNLOCKED_AT = "vaultr_autofill_unlocked_at"
     private const val KEY_TIMEOUT_MS = "vaultr_autofill_timeout_ms"
+    private const val KEY_OWNER_USER_ID = "vaultr_autofill_owner_user_id"
+    private const val KEY_PENDING_PASSKEYS_OWNER = "vaultr_pending_passkeys_owner"
     private const val DEFAULT_TIMEOUT_MS = 5 * 60 * 1000L // 5 minutes default
     private const val IMMEDIATE_HANDOFF_MAX_MS = 30 * 1000L // bounded single-flow handoff window for 0-min lock
 
@@ -101,17 +103,19 @@ object AutofillCredentialStore {
         try {
             migrateAndWipeLegacyPlaintextPrefs(context)
             val prefs = getPrefs(context)
-            lastUnlockedAt = prefs.getLong(KEY_UNLOCKED_AT, 0L)
             autoLockTimeoutMs = prefs.getLong(KEY_TIMEOUT_MS, DEFAULT_TIMEOUT_MS)
 
-            // Immediate lock (0ms) sessions never survive cold starts or persist across processes
+            // Immediate lock (0ms): preserve active in-process handoff while staying locked on cold starts
             if (autoLockTimeoutMs == 0L) {
-                val elapsedImmediate = if (lastUnlockedAt > 0L) System.currentTimeMillis() - lastUnlockedAt else Long.MAX_VALUE
-                if (cachedItems.isEmpty() || lastUnlockedAt == 0L || elapsedImmediate >= IMMEDIATE_HANDOFF_MAX_MS) {
+                val activeUnlockTs = lastUnlockedAt
+                val elapsedImmediate = if (activeUnlockTs > 0L) System.currentTimeMillis() - activeUnlockTs else Long.MAX_VALUE
+                if (cachedItems.isEmpty() || activeUnlockTs <= 0L || elapsedImmediate >= IMMEDIATE_HANDOFF_MAX_MS || elapsedImmediate < 0L) {
                     lockSession(context)
                 }
                 return
             }
+
+            lastUnlockedAt = prefs.getLong(KEY_UNLOCKED_AT, 0L)
 
             // If never unlocked or auto-lock timeout has expired, mark memory cache locked (do not wipe stored credentials)
             if (lastUnlockedAt == 0L) {
@@ -222,12 +226,22 @@ object AutofillCredentialStore {
         }
     }
 
-    fun syncCredentials(context: Context, jsonString: String, timeoutMs: Long = DEFAULT_TIMEOUT_MS) {
+    fun syncCredentials(
+        context: Context,
+        jsonString: String,
+        timeoutMs: Long = DEFAULT_TIMEOUT_MS,
+        ownerUserId: String = ""
+    ) {
         try {
             val incomingItems = parseJson(jsonString).toMutableList()
+            val prefs = getPrefs(context)
+            val effectiveOwner = ownerUserId.trim().ifBlank { prefs.getString(KEY_OWNER_USER_ID, "") ?: "" }
+            if (effectiveOwner.isNotBlank()) {
+                prefs.edit().putString(KEY_OWNER_USER_ID, effectiveOwner).apply()
+            }
 
-            // Merge and preserve any pending passkeys that have not been ingested into the incoming datasets yet
-            val pending = getPendingPasskeys(context)
+            // Merge and preserve any pending passkeys owned by the active account
+            val pending = getPendingPasskeys(context, effectiveOwner)
             if (pending.isNotEmpty()) {
                 for (p in pending) {
                     val pNorm = normalizeCredentialId(p.passkeyCredentialId)
@@ -247,7 +261,6 @@ object AutofillCredentialStore {
             autoLockTimeoutMs = timeoutMs
 
             val mergedJson = serializeToJson(incomingItems)
-            val prefs = getPrefs(context)
             val editor = prefs.edit()
                 .putString(KEY_CREDENTIALS, mergedJson)
                 .putLong(KEY_TIMEOUT_MS, autoLockTimeoutMs)
@@ -270,9 +283,11 @@ object AutofillCredentialStore {
             return false
         }
         lastUnlockedAt = System.currentTimeMillis()
-        try {
-            getPrefs(context).edit().putLong(KEY_UNLOCKED_AT, lastUnlockedAt).apply()
-        } catch (_: Exception) {}
+        if (autoLockTimeoutMs != 0L) {
+            try {
+                getPrefs(context).edit().putLong(KEY_UNLOCKED_AT, lastUnlockedAt).apply()
+            } catch (_: Exception) {}
+        }
         return true
     }
 
@@ -281,13 +296,20 @@ object AutofillCredentialStore {
         lastUnlockedAt = 0L
         try {
             val prefs = getPrefs(context)
-            prefs.edit()
+            val editor = prefs.edit()
                 .remove(KEY_CREDENTIALS)
                 .remove(KEY_UNLOCKED_AT)
                 .remove(KEY_PENDING_LOGINS)
-                .remove(KEY_PENDING_PASSKEYS)
-                .commit()
-            Log.d(TAG, "Wiped autofill credential store and pending queues")
+                .remove(KEY_OWNER_USER_ID)
+            // Keep pending passkeys only when bound to an explicit owning user so unsynced passkeys survive sign-out without leaking across accounts
+            val pendingOwner = prefs.getString(KEY_PENDING_PASSKEYS_OWNER, null)
+            if (pendingOwner.isNullOrBlank()) {
+                editor.remove(KEY_PENDING_PASSKEYS)
+                editor.remove(KEY_PENDING_PASSKEYS_OWNER)
+            }
+            editor.commit()
+            wipeLegacyPlaintextPrefs(context)
+            Log.d(TAG, "Wiped autofill credential store, active session, and pending logins")
         } catch (e: Exception) {
             Log.e(TAG, "Failed to clear credentials", e)
         }
@@ -628,7 +650,13 @@ object AutofillCredentialStore {
     fun savePendingPasskey(item: AutofillItem, context: Context) {
         try {
             val prefs = getPrefs(context)
-            val raw = prefs.getString(KEY_PENDING_PASSKEYS, null)
+            val ownerId = prefs.getString(KEY_OWNER_USER_ID, "") ?: ""
+            val existingOwner = prefs.getString(KEY_PENDING_PASSKEYS_OWNER, "") ?: ""
+            val raw = if (existingOwner.isBlank() || ownerId.isBlank() || existingOwner == ownerId) {
+                prefs.getString(KEY_PENDING_PASSKEYS, null)
+            } else {
+                null
+            }
             val pending = (if (!raw.isNullOrBlank()) parseJson(raw) else emptyList()).toMutableList()
             val targetNorm = normalizeCredentialId(item.passkeyCredentialId)
             val idx = pending.indexOfFirst {
@@ -639,16 +667,31 @@ object AutofillCredentialStore {
             } else {
                 pending.add(item)
             }
-            prefs.edit().putString(KEY_PENDING_PASSKEYS, serializeToJson(pending)).apply()
+            val editor = prefs.edit().putString(KEY_PENDING_PASSKEYS, serializeToJson(pending))
+            if (ownerId.isNotBlank()) {
+                editor.putString(KEY_PENDING_PASSKEYS_OWNER, ownerId)
+            }
+            editor.commit()
             Log.d(TAG, "Queued pending passkey for sync: ${item.username} (${item.passkeyRpId})")
         } catch (e: Exception) {
             Log.e(TAG, "Failed to queue pending passkey", e)
         }
     }
 
-    fun getPendingPasskeys(context: Context): List<AutofillItem> {
+    fun getPendingPasskeys(context: Context, expectedOwnerUserId: String? = null): List<AutofillItem> {
         return try {
-            val raw = getPrefs(context).getString(KEY_PENDING_PASSKEYS, null)
+            val prefs = getPrefs(context)
+            val activeOwner = expectedOwnerUserId?.trim()?.takeIf { it.isNotBlank() }
+                ?: prefs.getString(KEY_OWNER_USER_ID, "")?.takeIf { it.isNotBlank() }
+                ?: ""
+            val pendingOwner = prefs.getString(KEY_PENDING_PASSKEYS_OWNER, "") ?: ""
+            if (pendingOwner.isNotBlank() && activeOwner.isNotBlank() && pendingOwner != activeOwner) {
+                return emptyList()
+            }
+            if (pendingOwner.isNotBlank() && activeOwner.isBlank()) {
+                return emptyList()
+            }
+            val raw = prefs.getString(KEY_PENDING_PASSKEYS, null)
             if (!raw.isNullOrBlank()) parseJson(raw) else emptyList()
         } catch (e: Exception) {
             Log.e(TAG, "Failed to get pending passkeys", e)
@@ -664,9 +707,12 @@ object AutofillCredentialStore {
             val idSet = ids.toSet()
             val remaining = pending.filterNot { idSet.contains(it.id) || idSet.contains(it.passkeyCredentialId) }
             if (remaining.isEmpty()) {
-                prefs.edit().remove(KEY_PENDING_PASSKEYS).apply()
+                prefs.edit()
+                    .remove(KEY_PENDING_PASSKEYS)
+                    .remove(KEY_PENDING_PASSKEYS_OWNER)
+                    .commit()
             } else {
-                prefs.edit().putString(KEY_PENDING_PASSKEYS, serializeToJson(remaining)).apply()
+                prefs.edit().putString(KEY_PENDING_PASSKEYS, serializeToJson(remaining)).commit()
             }
             Log.d(TAG, "Acknowledged ${ids.size} pending passkey(s), ${remaining.size} remaining")
         } catch (e: Exception) {

@@ -76,14 +76,14 @@ export function getAvatarUri(image?: string | null, serverUrl?: string | null): 
 
     const apiIdx = parsed.pathname.indexOf("/api/avatars/");
     if (apiIdx !== -1) {
-      return `${cleanServer}${parsed.pathname.slice(apiIdx)}`;
+      return `${cleanServer}${parsed.pathname.slice(apiIdx)}${parsed.search}`;
     }
 
     const directIdx = parsed.pathname.indexOf("/avatars/");
     if (directIdx !== -1) {
       const remainder = parsed.pathname.slice(directIdx + "/avatars/".length);
       if (remainder) {
-        return `${cleanServer}/api/avatars/${remainder}`;
+        return `${cleanServer}/api/avatars/${remainder}${parsed.search}`;
       }
     }
 
