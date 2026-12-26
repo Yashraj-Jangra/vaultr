@@ -58,12 +58,11 @@ class VaultrAutofillService : AutofillService() {
             callback.onSuccess(null); return
         }
 
-        val targetQuery = parsed.webDomain ?: parsed.packageName
-        val matches = AutofillCredentialStore.findMatches(targetQuery)
+        val matches = AutofillCredentialStore.findMatches(parsed.webDomain, parsed.packageName)
         val vaultCount = AutofillCredentialStore.getCount()
 
         // ── 1. Locked / empty vault → show "Vault is locked" prompt on dropdown & inline keyboard ──
-        if (vaultCount == 0) {
+        if (AutofillCredentialStore.isVaultLocked() || vaultCount == 0) {
             val unlockDataset = buildUnlockDataset(parsed.usernameId, parsed.passwordId, parsed.webDomain, parsed.packageName, request)
             if (unlockDataset != null) {
                 callback.onSuccess(FillResponse.Builder().addDataset(unlockDataset).build())
@@ -118,6 +117,45 @@ class VaultrAutofillService : AutofillService() {
     }
 
     override fun onSaveRequest(request: SaveRequest, callback: SaveCallback) {
+        AutofillCredentialStore.initialize(applicationContext)
+        val contexts = request.fillContexts
+        if (contexts.isEmpty()) {
+            callback.onSuccess()
+            return
+        }
+
+        val saved = StructureParser.parseForSave(contexts)
+        if (saved.hasDomainConflict) {
+            Log.w(TAG, "Ignoring save request due to conflicting web domains across frames")
+            callback.onSuccess()
+            return
+        }
+
+        val destination = saved.webDomain?.takeIf { it.isNotBlank() }
+            ?: saved.packageName?.takeIf { it.isNotBlank() }?.let { "androidapp:$it" }
+
+        if (saved.password.isNullOrBlank() || destination.isNullOrBlank()) {
+            Log.d(TAG, "Ignoring save request with missing password or destination")
+            callback.onSuccess()
+            return
+        }
+
+        val itemName = (saved.webDomain ?: saved.packageName ?: "Saved Login").removePrefix("androidapp:")
+        val pendingItem = AutofillItem(
+            id = "pending_login_${System.currentTimeMillis()}",
+            name = itemName,
+            domain = destination,
+            username = saved.username?.trim() ?: "",
+            password = saved.password,
+            urls = listOf(destination)
+        )
+        val persisted = AutofillCredentialStore.savePendingLogin(pendingItem, applicationContext)
+        if (!persisted) {
+            Log.e(TAG, "Failed to persist captured autofill credentials for $destination")
+            callback.onFailure("Failed to persist captured credentials securely")
+            return
+        }
+        Log.d(TAG, "Queued captured autofill credentials for $destination")
         callback.onSuccess()
     }
 

@@ -1,6 +1,7 @@
 package com.vaultr.mobile.autofill
 
 import android.app.assist.AssistStructure
+import android.service.autofill.FillContext
 import android.text.InputType
 import android.util.Log
 import android.view.View
@@ -22,6 +23,14 @@ data class AutofillFieldInfo(
     val isPassword: Boolean,
     val hint: String?,
     val resourceId: String?
+)
+
+data class SavedCredentials(
+    val webDomain: String?,
+    val packageName: String?,
+    val username: String?,
+    val password: String?,
+    val hasDomainConflict: Boolean = false
 )
 
 object StructureParser {
@@ -122,6 +131,172 @@ object StructureParser {
         )
     }
 
+    /** Extracts user-entered username/password values from an AssistStructure during Autofill SaveRequest. */
+    fun parseForSave(structure: AssistStructure): SavedCredentials {
+        return parseForSaveStructures(listOf(structure))
+    }
+
+    /** Extracts user-entered username/password across FillContexts while enforcing single-origin integrity. */
+    fun parseForSave(contexts: List<FillContext>): SavedCredentials {
+        if (contexts.isEmpty()) {
+            return SavedCredentials(null, null, null, null, hasDomainConflict = false)
+        }
+        return parseForSaveStructures(contexts.map { it.structure })
+    }
+
+    private data class CapturedSaveCandidate(
+        val webDomain: String?,
+        val packageName: String?,
+        val username: String?,
+        val password: String?,
+        val hasNewPassword: Boolean,
+        val hasDomainConflict: Boolean
+    )
+
+    private fun parseForSaveStructures(structures: List<AssistStructure>): SavedCredentials {
+        val perContext = mutableListOf<CapturedSaveCandidate>()
+
+        for (structure in structures) {
+            val distinctStructureDomains = linkedSetOf<String>()
+            val pkg = structure.activityComponent?.packageName
+            var detectedDomain: String? = null
+            var password: String? = null
+            var passwordDomain: String? = null
+            var sawNewPassword = false
+            val usernameCandidates = mutableListOf<Pair<String, String?>>()
+
+            val nodeCount = structure.windowNodeCount
+            for (i in 0 until nodeCount) {
+                val windowNode = structure.getWindowNodeAt(i)
+                traverseNodeWithDomain(windowNode.rootViewNode, null) { node, inheritedDomain ->
+                    val rawNodeDomain = node.webDomain?.takeIf { it.isNotBlank() }
+                        ?.let { AutofillCredentialStore.normalizeDomain(it) }
+                        ?.takeIf { it.isNotBlank() }
+
+                    var effectiveDomain = rawNodeDomain ?: inheritedDomain
+                    if (rawNodeDomain != null) {
+                        distinctStructureDomains.add(rawNodeDomain)
+                        if (detectedDomain == null) detectedDomain = rawNodeDomain
+                    }
+
+                    if (effectiveDomain == null && node.htmlInfo != null) {
+                        val tag = node.htmlInfo?.tag
+                        if (tag.equals("form", ignoreCase = true) || tag.equals("input", ignoreCase = true)) {
+                            node.htmlInfo?.attributes?.forEach { attr ->
+                                if (attr.first.equals("action", ignoreCase = true) || attr.first.equals("origin", ignoreCase = true)) {
+                                    val d = AutofillCredentialStore.normalizeDomain(attr.second)
+                                    if (d.isNotEmpty() && !d.startsWith("/") && !d.contains(" ")) {
+                                        effectiveDomain = d
+                                        if (detectedDomain == null) detectedDomain = d
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if (isExcludedField(node)) return@traverseNodeWithDomain effectiveDomain
+
+                    val isEditable = (node.className?.contains("EditText", ignoreCase = true) == true) ||
+                        (node.autofillType == View.AUTOFILL_TYPE_TEXT) ||
+                        (node.htmlInfo?.tag.equals("input", ignoreCase = true))
+
+                    if (!isEditable) return@traverseNodeWithDomain effectiveDomain
+
+                    val value = node.autofillValue?.let { if (it.isText) it.textValue?.toString() else null }
+                        ?: node.text?.toString()
+                    if (value.isNullOrBlank()) return@traverseNodeWithDomain effectiveDomain
+
+                    if (isPasswordField(node)) {
+                        val isNewPass = hasNewPasswordHint(node)
+                        if (isNewPass || (!sawNewPassword && password == null)) {
+                            password = value
+                            passwordDomain = effectiveDomain
+                            if (isNewPass) sawNewPassword = true
+                        }
+                    } else if (isUsernameField(node)) {
+                        usernameCandidates.add(value.trim() to effectiveDomain)
+                    }
+
+                    effectiveDomain
+                }
+            }
+
+            if (distinctStructureDomains.size > 1) {
+                return SavedCredentials(
+                    webDomain = null,
+                    packageName = pkg,
+                    username = null,
+                    password = null,
+                    hasDomainConflict = true
+                )
+            }
+
+            val resolvedDomain = passwordDomain ?: detectedDomain
+            val matchingUsername = usernameCandidates.firstOrNull { (_, uDomain) ->
+                resolvedDomain == null || uDomain == null || uDomain.equals(resolvedDomain, ignoreCase = true)
+            }?.first
+
+            perContext.add(
+                CapturedSaveCandidate(
+                    webDomain = resolvedDomain,
+                    packageName = pkg,
+                    username = matchingUsername,
+                    password = password,
+                    hasNewPassword = sawNewPassword,
+                    hasDomainConflict = false
+                )
+            )
+        }
+
+        // Prefer the latest FillContext holding a password (prefer explicit newPassword across contexts if present)
+        val passContext = perContext.lastOrNull { it.hasNewPassword && !it.password.isNullOrBlank() }
+            ?: perContext.lastOrNull { !it.password.isNullOrBlank() }
+            ?: perContext.lastOrNull()
+
+        if (passContext == null) {
+            return SavedCredentials(null, null, null, null, hasDomainConflict = false)
+        }
+
+        val targetDomain = passContext.webDomain
+        val targetPkg = passContext.packageName
+        var finalUsername = passContext.username
+
+        // Multi-step login flow (screen 1 username -> screen 2 password): pull username only from same-destination context
+        if (finalUsername.isNullOrBlank()) {
+            finalUsername = perContext.asReversed().firstNotNullOfOrNull { ctx ->
+                val sameWeb = targetDomain != null && ctx.webDomain != null && targetDomain.equals(ctx.webDomain, ignoreCase = true)
+                val sameNative = targetDomain == null && ctx.webDomain == null && !targetPkg.isNullOrBlank() && targetPkg == ctx.packageName
+                if (sameWeb || sameNative) ctx.username?.takeIf { it.isNotBlank() } else null
+            }
+        }
+
+        return SavedCredentials(
+            webDomain = targetDomain,
+            packageName = targetPkg,
+            username = finalUsername,
+            password = passContext.password,
+            hasDomainConflict = false
+        )
+    }
+
+    private fun traverseNodeWithDomain(
+        node: AssistStructure.ViewNode?,
+        inheritedDomain: String?,
+        visitor: (AssistStructure.ViewNode, String?) -> String?
+    ) {
+        if (node == null) return
+        val nextDomain = visitor(node, inheritedDomain)
+        val childCount = node.childCount
+        for (i in 0 until childCount) {
+            traverseNodeWithDomain(node.getChildAt(i), nextDomain, visitor)
+        }
+    }
+
+    private fun hasNewPasswordHint(node: AssistStructure.ViewNode): Boolean {
+        val hints = node.autofillHints ?: return false
+        return hints.any { it.equals("newPassword", ignoreCase = true) }
+    }
+
     private fun traverseNode(node: AssistStructure.ViewNode?, callback: (AssistStructure.ViewNode) -> Unit) {
         if (node == null) return
         callback(node)
@@ -164,9 +339,10 @@ object StructureParser {
             }
         }
 
-        // Check filter input type
+        // Check filter input type (exact variation mask so password bit 0x80 never overlaps filter 0xb0)
         val inputType = node.inputType
-        if ((inputType and InputType.TYPE_TEXT_VARIATION_FILTER) != 0) {
+        if ((inputType and InputType.TYPE_MASK_CLASS) == InputType.TYPE_CLASS_TEXT &&
+            (inputType and InputType.TYPE_MASK_VARIATION) == InputType.TYPE_TEXT_VARIATION_FILTER) {
             return true
         }
 
@@ -188,12 +364,16 @@ object StructureParser {
             }
         }
 
-        // Check input type flags
+        // Check exact class + variation masks so email/filter bits never overlap password variations
         val inputType = node.inputType
-        val isPassType = (inputType and InputType.TYPE_TEXT_VARIATION_PASSWORD) != 0 ||
-                (inputType and InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD) != 0 ||
-                (inputType and InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD) != 0 ||
-                (inputType and InputType.TYPE_NUMBER_VARIATION_PASSWORD) != 0
+        val inputClass = inputType and InputType.TYPE_MASK_CLASS
+        val inputVariation = inputType and InputType.TYPE_MASK_VARIATION
+        val isPassType = (inputClass == InputType.TYPE_CLASS_TEXT && (
+            inputVariation == InputType.TYPE_TEXT_VARIATION_PASSWORD ||
+            inputVariation == InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD ||
+            inputVariation == InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
+        )) || (inputClass == InputType.TYPE_CLASS_NUMBER &&
+            inputVariation == InputType.TYPE_NUMBER_VARIATION_PASSWORD)
 
         if (isPassType) return true
 
@@ -228,10 +408,14 @@ object StructureParser {
             }
         }
 
-        // Check input type flags
+        // Check exact class + variation mask for email username fields
         val inputType = node.inputType
-        val isEmailType = (inputType and InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS) != 0 ||
-                (inputType and InputType.TYPE_TEXT_VARIATION_WEB_EMAIL_ADDRESS) != 0
+        val inputClass = inputType and InputType.TYPE_MASK_CLASS
+        val inputVariation = inputType and InputType.TYPE_MASK_VARIATION
+        val isEmailType = inputClass == InputType.TYPE_CLASS_TEXT && (
+            inputVariation == InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS ||
+            inputVariation == InputType.TYPE_TEXT_VARIATION_WEB_EMAIL_ADDRESS
+        )
 
         if (isEmailType) return true
 

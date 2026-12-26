@@ -354,9 +354,10 @@ class PasskeyAuthActivity : Activity() {
                     Log.d(TAG, "Added post-unlock passkey entry for ${passkey.username} on $rpId")
                 }
             } else if (option is BeginGetPasswordOption) {
-                val target = if (origin.isNotBlank()) origin else callingPackage
-                val matches = AutofillCredentialStore.findMatchesInStorage(applicationContext, target)
-                Log.d(TAG, "Post-unlock: found ${matches.size} password matches for target '$target'")
+                val webOrigin = origin.ifBlank { null }
+                val pkgTarget = if (webOrigin == null) callingPackage.ifBlank { null } else null
+                val matches = AutofillCredentialStore.findMatchesInStorage(applicationContext, webOrigin, pkgTarget)
+                Log.d(TAG, "Post-unlock: found ${matches.size} password matches for origin='$webOrigin' pkg='$callingPackage'")
 
                 for (login in matches) {
                     if (login.password.isBlank()) continue
@@ -387,7 +388,7 @@ class PasskeyAuthActivity : Activity() {
                     }.build()
 
                     responseBuilder.addCredentialEntry(entry)
-                    Log.d(TAG, "Added post-unlock password entry for ${login.username} on $target")
+                    Log.d(TAG, "Added post-unlock password entry for ${login.username} on ${webOrigin ?: pkgTarget}")
                 }
             }
         }
@@ -592,6 +593,9 @@ class PasskeyAuthActivity : Activity() {
         val getCredentialResponse = GetCredentialResponse(publicKeyCredential)
         PendingIntentHandler.setGetCredentialResponse(resultIntent, getCredentialResponse)
 
+        if (AutofillCredentialStore.isImmediateLock()) {
+            AutofillCredentialStore.lockSession(applicationContext)
+        }
         setResult(Activity.RESULT_OK, resultIntent)
         finish()
     }
@@ -808,6 +812,9 @@ class PasskeyAuthActivity : Activity() {
         AutofillCredentialStore.addOrUpdatePasskey(newPasskeyItem, applicationContext)
         Log.d(TAG, "Successfully created and saved new passkey for $username on $rpId")
 
+        if (AutofillCredentialStore.isImmediateLock()) {
+            AutofillCredentialStore.lockSession(applicationContext)
+        }
         setResult(Activity.RESULT_OK, resultIntent)
         finish()
     }
@@ -865,6 +872,9 @@ class PasskeyAuthActivity : Activity() {
         val getCredentialResponse = GetCredentialResponse(passwordCredential)
         PendingIntentHandler.setGetCredentialResponse(resultIntent, getCredentialResponse)
 
+        if (AutofillCredentialStore.isImmediateLock()) {
+            AutofillCredentialStore.lockSession(applicationContext)
+        }
         Log.d(TAG, "Successfully returned password credential for $username")
         setResult(Activity.RESULT_OK, resultIntent)
         finish()
@@ -874,6 +884,9 @@ class PasskeyAuthActivity : Activity() {
         val resultIntent = Intent()
         val createResponse = CreatePasswordResponse()
         PendingIntentHandler.setCreateCredentialResponse(resultIntent, createResponse)
+        if (AutofillCredentialStore.isImmediateLock()) {
+            AutofillCredentialStore.lockSession(applicationContext)
+        }
         Log.d(TAG, "Successfully handled password create")
         setResult(Activity.RESULT_OK, resultIntent)
         finish()
@@ -885,6 +898,9 @@ class PasskeyAuthActivity : Activity() {
             resultIntent,
             GetCredentialUnknownException(message)
         )
+        if (AutofillCredentialStore.isImmediateLock()) {
+            AutofillCredentialStore.lockSession(applicationContext)
+        }
         setResult(Activity.RESULT_CANCELED, resultIntent)
         finish()
     }
@@ -895,6 +911,9 @@ class PasskeyAuthActivity : Activity() {
             resultIntent,
             CreateCredentialUnknownException(message)
         )
+        if (AutofillCredentialStore.isImmediateLock()) {
+            AutofillCredentialStore.lockSession(applicationContext)
+        }
         setResult(Activity.RESULT_CANCELED, resultIntent)
         finish()
     }

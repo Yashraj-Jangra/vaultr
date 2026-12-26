@@ -76,6 +76,7 @@ dist/
 next-env.d.ts
 packages/core/src/*.js
 packages/core/src/*.d.ts
+**/.test-dist/
 
 # ==========================================
 # Mobile (React Native / Expo / Android / iOS)

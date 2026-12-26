@@ -93,39 +93,52 @@ export async function POST(req: NextRequest) {
 }
 
 export async function DELETE(req: NextRequest) {
+  const { purgeUserAttachmentsOrThrow, StoragePurgeError } = await import("@/lib/purgeUserStorage");
   try {
     const user = await verifyUserToken(req);
 
-    // Verify 24h deletion cooldown has elapsed
-    const [profile] = await db
-      .select({ scheduledDeleteAt: userProfiles.scheduledDeleteAt })
-      .from(userProfiles)
-      .where(eq(userProfiles.userId, user.id));
+    // Serialize cooldown verification, S3 purge, and DB deletion behind a single-user row lock
+    // so concurrent cancellations, reschedules, or attachment uploads cannot race with the wipe.
+    const outcome = await db.transaction(async (tx) => {
+      const [profile] = await tx
+        .select({ scheduledDeleteAt: userProfiles.scheduledDeleteAt })
+        .from(userProfiles)
+        .where(eq(userProfiles.userId, user.id))
+        .for("update");
 
-    if (!profile?.scheduledDeleteAt || new Date() < new Date(profile.scheduledDeleteAt)) {
+      if (!profile?.scheduledDeleteAt || new Date() < new Date(profile.scheduledDeleteAt)) {
+        return "cooldown_not_elapsed" as const;
+      }
+
+      // Remove vault rows and clear schedule inside the locked transaction first; if S3 purge throws,
+      // Postgres rolls back both deletions so the user retains intact rows and cooldown schedule.
+      await tx.delete(vaultItems).where(eq(vaultItems.userId, user.id));
+      await tx
+        .update(userProfiles)
+        .set({ scheduledDeleteAt: null, storageUsedBytes: 0 })
+        .where(eq(userProfiles.userId, user.id));
+
+      await purgeUserAttachmentsOrThrow(user.id);
+      return "wiped" as const;
+    });
+
+    if (outcome === "cooldown_not_elapsed") {
       return NextResponse.json(
         { error: "Vault deletion must be scheduled 24 hours in advance." },
         { status: 403 }
       );
     }
 
-    // Cooldown elapsed — perform wipe
-    // 1. Purge all encrypted attachments from S3
-    const { deleteAllUserAttachments } = await import("@/lib/storage");
-    await deleteAllUserAttachments(user.id).catch(() => {});
-
-    // 2. Delete all vault items from DB
-    await db.delete(vaultItems).where(eq(vaultItems.userId, user.id));
-
-    // 3. Reset scheduledDeleteAt and storageUsedBytes
-    await db
-      .update(userProfiles)
-      .set({ scheduledDeleteAt: null, storageUsedBytes: 0 })
-      .where(eq(userProfiles.userId, user.id));
-
     return NextResponse.json({ success: true });
   } catch (err) {
     if (err instanceof Response) return err;
+    if (err instanceof StoragePurgeError) {
+      console.error("[DELETE /api/vault/items] Attachment purge failed; DB changes rolled back:", err);
+      return NextResponse.json(
+        { error: "Unable to purge encrypted attachments from storage right now. Your deletion schedule remains active; please retry shortly." },
+        { status: 503 }
+      );
+    }
     console.error("[DELETE /api/vault/items]", err);
     return NextResponse.json({ error: "Internal Server Error" }, { status: 500 });
   }

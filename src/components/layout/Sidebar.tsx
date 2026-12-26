@@ -399,6 +399,11 @@ export function Sidebar({ mobileOpen, onClose }: SidebarProps) {
   const activeType   = searchParams.get("type");
   const activeTag    = searchParams.get("tag");
 
+  const folderNavGenRef = useRef(0);
+  useEffect(() => {
+    folderNavGenRef.current += 1;
+  }, [pathname, activeFolder, activeFilter, activeType, activeTag]);
+
   const liveItems  = items.filter(i => !i.deletedAt);
   const trashCount = items.filter(i => !!i.deletedAt).length;
   const favCount   = liveItems.filter(i => i.favorite).length;
@@ -518,18 +523,30 @@ export function Sidebar({ mobileOpen, onClose }: SidebarProps) {
     }
   };
 
-  const handleCreateChild = (parentPath: string, childName: string) => {
+  const handleCreateChild = async (parentPath: string, childName: string) => {
     const newPath = `${parentPath}/${childName}`;
-    addCustomFolder(newPath);
-    // Expand the parent so the child is immediately visible
-    if (collapsedFolderNodes.has(parentPath)) toggleFolderNode(parentPath);
-    router.push(`/vault?folder=${encodeURIComponent(newPath)}`);
+    const gen = folderNavGenRef.current;
+    try {
+      await addCustomFolder(newPath);
+      if (folderNavGenRef.current !== gen) return;
+      // Expand the parent so the child is immediately visible
+      if (collapsedFolderNodes.has(parentPath)) toggleFolderNode(parentPath);
+      router.push(`/vault?folder=${encodeURIComponent(newPath)}`);
+    } catch {
+      // Server persistence failed; do not navigate to non-existent folder
+    }
   };
 
   const handleCreateRoot = async (name: string) => {
-    setCreatingRootFolder(false);
-    addCustomFolder(name);
-    router.push(`/vault?folder=${encodeURIComponent(name)}`);
+    const gen = folderNavGenRef.current;
+    try {
+      await addCustomFolder(name);
+      setCreatingRootFolder(false);
+      if (folderNavGenRef.current !== gen) return;
+      router.push(`/vault?folder=${encodeURIComponent(name)}`);
+    } catch {
+      // Keep root folder input open if creation failed
+    }
   };
 
   return (
@@ -711,7 +728,10 @@ export function Sidebar({ mobileOpen, onClose }: SidebarProps) {
                 <InlineInput
                   placeholder="folder name"
                   onConfirm={handleCreateRoot}
-                  onCancel={() => setCreatingRootFolder(false)}
+                  onCancel={() => {
+                    folderNavGenRef.current += 1;
+                    setCreatingRootFolder(false);
+                  }}
                   indent={0}
                   icon={<FolderPlus className="w-3.5 h-3.5 text-neutral-500" />}
                 />

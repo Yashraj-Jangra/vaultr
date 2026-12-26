@@ -30,6 +30,7 @@ services:
       - BETTER_AUTH_URL=${BETTER_AUTH_URL:?BETTER_AUTH_URL is required}
       - NEXT_PUBLIC_APP_URL=${NEXT_PUBLIC_APP_URL:?NEXT_PUBLIC_APP_URL is required}
       - TRUSTED_ORIGINS=${TRUSTED_ORIGINS}
+      - TRUSTED_PROXY=${TRUSTED_PROXY:-}
 
       # Google OAuth (optional — leave unset to disable Google sign-in)
       - GOOGLE_CLIENT_ID=${GOOGLE_CLIENT_ID}

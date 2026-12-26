@@ -4,6 +4,7 @@ import React, { useState, useRef, useEffect, ChangeEvent } from "react";
 import Papa from "papaparse";
 import { useAuth } from "@/hooks/useAuth";
 import { useVault } from "@/context/VaultContext";
+import { endVaultAuthSession } from "@/hooks/useVaultSession";
 import { useCrypto, deriveKey } from "@/hooks/useCrypto";
 import { Button } from "@/components/ui/Button";
 import { Input } from "@/components/ui/Input";
@@ -579,12 +580,21 @@ export default function DataSettingsPage() {
         }
       }
 
-      const res = await fetch("/api/vault/schedule-delete", { method: "POST" });
+      const res = await fetch("/api/vault/schedule-delete", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ confirm: "DELETE" }),
+      });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || "Failed to schedule deletion");
 
       setScheduledDeleteAt(data.scheduledDeleteAt);
-      setDeleteMsg({ text: "Vault deletion scheduled. An alert email was dispatched.", ok: true });
+      setDeleteMsg({
+        text: data.emailDispatched
+          ? "Vault deletion scheduled. An alert email was dispatched."
+          : "Vault deletion scheduled. No alert email was sent (SMTP is not configured or delivery failed).",
+        ok: true,
+      });
       setDeleteConfirm("");
       setMasterPasswordInput("");
     } catch (err: any) {
@@ -627,8 +637,21 @@ export default function DataSettingsPage() {
     if (deleteAccountConfirm !== "DELETE ACCOUNT") return;
     setDeletingAccount(true);
     try {
-      const res = await fetch("/api/vault/profile", { method: "DELETE" });
-      if (!res.ok) throw new Error("Account deletion failed");
+      const res = await fetch("/api/settings/delete-account", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+      });
+      if (!res.ok) {
+        const errData = await res.json().catch(() => null);
+        throw new Error(errData?.error || "Account deletion failed");
+      }
+      if (user?.id) {
+        endVaultAuthSession(user.id);
+        try {
+          localStorage.removeItem(`vaultr_custom_folders_${user.id}`);
+          localStorage.removeItem(`vaultr_autolock_min_${user.id}`);
+        } catch {}
+      }
       window.location.href = "/auth";
     } catch (err: any) {
       setAccountDeleteMsg({ text: err.message || "Failed to delete account.", ok: false });
@@ -783,7 +806,7 @@ export default function DataSettingsPage() {
                       <p className="text-[12px] text-amber-400/80 leading-relaxed">
                         {new Date() >= new Date(scheduledDeleteAt)
                           ? "The 24-hour waiting period has completed. You may now permanently wipe all vault data."
-                          : `Scheduled for ${new Date(scheduledDeleteAt).toLocaleString()}. An alert email was dispatched. You can cancel this request anytime before the timer completes.`}
+                          : `Scheduled for ${new Date(scheduledDeleteAt).toLocaleString()}. An email notification was requested if SMTP is configured. You can cancel this request anytime before the timer completes.`}
                       </p>
                     </div>
                   </div>

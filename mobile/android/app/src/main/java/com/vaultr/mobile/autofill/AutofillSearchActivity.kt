@@ -73,6 +73,7 @@ class AutofillSearchActivity : Activity() {
     private var allItems: List<AutofillItem> = emptyList()
     private var suggestedItems: List<AutofillItem> = emptyList()
     private var displayItems: MutableList<AutofillItem> = mutableListOf()
+    private var hasActiveContextTarget = false
     private lateinit var adapter: SearchAdapter
 
     private val unlockReceiver = object : BroadcastReceiver() {
@@ -197,8 +198,18 @@ class AutofillSearchActivity : Activity() {
         }
     }
 
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) {
+            ClipboardHelper.flushPendingClear(applicationContext)
+        }
+    }
+
     override fun onDestroy() {
         super.onDestroy()
+        if (isFinishing && !VaultrAutofillModule.isAutofillUnlockPending && AutofillCredentialStore.isImmediateLock()) {
+            AutofillCredentialStore.lockSession(applicationContext)
+        }
         try {
             unregisterReceiver(unlockReceiver)
         } catch (_: Exception) {}
@@ -218,6 +229,7 @@ class AutofillSearchActivity : Activity() {
         adapter = SearchAdapter(
             context = this,
             items = displayItems,
+            isDestinationMismatch = { item -> hasActiveContextTarget && suggestedItems.none { it.id == item.id } },
             onFill = { item -> fillIntoActivePage(item) },
             onCopyUser = { item -> copyToClipboardSecure("Username", item.username) },
             onCopyPass = { item -> copyToClipboardSecure("Password", item.password) }
@@ -268,9 +280,10 @@ class AutofillSearchActivity : Activity() {
         val targetPkg = passedPackageName ?: VaultrAccessibilityService.currentContext.packageName
 
         val target = targetDomain ?: targetPkg
+        hasActiveContextTarget = !target.isNullOrBlank()
 
         if (!target.isNullOrBlank()) {
-            suggestedItems = AutofillCredentialStore.findMatches(target)
+            suggestedItems = AutofillCredentialStore.findMatches(targetDomain, targetPkg)
             val displayLabel = targetDomain ?: getAppLabel(targetPkg)
 
             if (suggestedItems.isNotEmpty()) {
@@ -292,6 +305,7 @@ class AutofillSearchActivity : Activity() {
                 return
             }
         } else {
+            suggestedItems = emptyList()
             textDetectedContext.text = "Search all accounts in vault"
             textDetectedContext.setTextColor(0xFFA1A1AA.toInt())
         }
@@ -489,16 +503,8 @@ class AutofillSearchActivity : Activity() {
             Toast.makeText(this, "No $label saved", Toast.LENGTH_SHORT).show()
             return
         }
-        val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-        clipboard.setPrimaryClip(ClipData.newPlainText(label, value))
+        ClipboardHelper.copySensitive(applicationContext, label, value, 45)
         Toast.makeText(this, "$label copied", Toast.LENGTH_SHORT).show()
-        Handler(Looper.getMainLooper()).postDelayed({
-            try {
-                if (clipboard.hasPrimaryClip()) {
-                    clipboard.setPrimaryClip(ClipData.newPlainText("", ""))
-                }
-            } catch (_: Exception) {}
-        }, 45_000)
     }
 
     private fun getAppLabel(pkg: String?): String {
@@ -515,6 +521,7 @@ class AutofillSearchActivity : Activity() {
     private class SearchAdapter(
         private val context: Context,
         private val items: List<AutofillItem>,
+        private val isDestinationMismatch: (AutofillItem) -> Boolean,
         private val onFill: (AutofillItem) -> Unit,
         private val onCopyUser: (AutofillItem) -> Unit,
         private val onCopyPass: (AutofillItem) -> Unit
@@ -537,7 +544,20 @@ class AutofillSearchActivity : Activity() {
 
             val initial = item.name.firstOrNull()?.uppercaseChar()?.toString() ?: "V"
             title.text = item.name
-            subtitle.text = item.username.ifBlank { item.domain ?: "Password only" }
+
+            val baseSubtitle = item.username.ifBlank { item.domain ?: "Password only" }
+            if (isDestinationMismatch(item)) {
+                val destLabel = item.domain?.takeIf { it.isNotBlank() } ?: item.urls.firstOrNull()
+                subtitle.text = if (!destLabel.isNullOrBlank()) {
+                    "$baseSubtitle · For $destLabel (different site)"
+                } else {
+                    "$baseSubtitle · Different site"
+                }
+                subtitle.setTextColor(0xFFF59E0B.toInt())
+            } else {
+                subtitle.text = baseSubtitle
+                subtitle.setTextColor(0xFFA1A1AA.toInt())
+            }
 
             // Async Favicon resolution with letter monogram fallback
             val targetDomain = item.domain ?: item.urls.firstOrNull()
