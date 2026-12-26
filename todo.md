@@ -1,6 +1,9 @@
-## Current Session: Security Hardening Phases 1–6 & Edge Extension Store Icon Fix (2026-12-26) · Branch: `dev`
+## Current Session: Release Preparation `v0.2.15` (2026-12-27) · Branch: `dev`
 
 ### ✅ What Was Done
+- **Version Bump & Release Prep (`0.2.14` -> `0.2.15`, Android `versionCode 15`, iOS `buildNumber 15`)**:
+  - Synchronized `0.2.15` across `packages/core/src/version.ts` (`VAULTR_BUILD_NUMBER = "2026.12.27"`), `package.json`, `package-lock.json`, `packages/core/package.json`, `extension/package.json`, `extension/manifest.json`, `mobile/package.json`, `mobile/app.json`, `mobile/android/app/build.gradle`, and `README.md`.
+  - Added `v0.2.15` release highlights in `src/app/changelog/page.tsx` and rebuilt `extension/vaultr-extension.zip` with the updated `0.2.15` manifest and dark squircle icons.
 - **Microsoft Edge Add-ons / Light-Theme Extension Icons Fixed**:
   - Replaced white-on-transparent `vaultr-lock-dark-transparent-{16,32,48,128}.png` with crisp dark `#09090b` rounded squircle badge icons (`vaultr-lock-dark-solid-{16,32,48,128}.png`) in both `public/icons/` and `extension/icons/` so extension icons remain visible against Edge Add-ons' white background as well as light/dark browser toolbars and extension pages.
   - Updated `extension/manifest.json` (`icons` and `action.default_icon`) and `extension/src/popup/PasskeyApprovalScreen.tsx` to reference `icons/vaultr-lock-dark-solid-*.png`.
@@ -28,7 +31,7 @@
 - Upload the rebuilt `extension/vaultr-extension.zip` and `extension/store-assets/edge-store-logo-300.png` (300×300 Store Logo) in Microsoft Edge Partner Center so the public Add-ons marketplace listing reflects the dark badge logo.
 - Remaining deferred backlog items (Phase 7): `#54`–`#58`, `#60`, `#61` (pre-existing ESLint cleanup across legacy files).
 - Review and merge open Dependabot dependency PRs targeting `dev` (`#64`–`#67`, `#69`, `#72`, `#74`–`#80`, `#82`–`#89`).
-- When ready, ask the user before bumping version (`0.2.14` -> `0.3.0`) and opening the `dev -> main` release PR (using `Closes #<num>` to auto-close resolved issues on merge).
+- Merge the `v0.2.15` `dev -> main` release PR once checks pass and tag `v0.2.15` on `main`.
 
 ---
 
