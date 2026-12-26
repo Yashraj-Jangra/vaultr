@@ -28,7 +28,7 @@
     "@types/nodemailer": "^8.0.2",
     "@types/papaparse": "^5.5.2",
     "@types/ua-parser-js": "^0.7.39",
-    "better-auth": "^1.7.5",
+    "better-auth": "^1.7.30",
     "dotenv": "^17.4.2",
     "drizzle-orm": "^0.45.2",
     "lucide-react": "^1.7.0",
