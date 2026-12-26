@@ -1,6 +1,7 @@
 /**
  * Mobile Connectivity & Health Probe Service
- * Provides lightweight network availability checks with zero external dependencies.
+ * Provides lightweight network availability checks and automatic online recovery
+ * via AppState foreground events + 15s polling without native NetInfo binary deps (#39).
  */
 
 import { AppState, AppStateStatus } from "react-native";

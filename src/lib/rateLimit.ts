@@ -4,6 +4,10 @@
  * Lightweight, zero-dependency sliding-window rate limiter for Next.js API routes.
  * Tracks request timestamps in memory per key, automatically sweeps expired entries,
  * and produces standard RFC-compliant rate limit headers.
+ *
+ * Deployment note (#31): this store is process-local (suited for single-instance
+ * self-hosted Docker deployments). Multi-instance horizontal scaling requires a
+ * shared Redis/Postgres-backed rate-limit store so quotas synchronize across nodes.
  */
 
 import { NextRequest } from "next/server";

@@ -7,6 +7,7 @@
  */
 
 import * as SecureStore from "expo-secure-store";
+import * as Crypto from "expo-crypto";
 import { deriveKey, encrypt, decrypt } from "@vaultr/core";
 import { uint8ArrayToBase64 } from "../utils/base64";
 
@@ -70,15 +71,11 @@ export async function setupPin(pin: string, masterPassword: string): Promise<{ s
       return { success: false, error: "Master password is required to configure PIN unlock." };
     }
 
-    // 1. Generate 16-byte random salt
-    const saltBytes = new Uint8Array(16);
-    if (typeof globalThis !== "undefined" && globalThis.crypto?.getRandomValues) {
-      globalThis.crypto.getRandomValues(saltBytes);
-    } else {
-      for (let i = 0; i < 16; i++) {
-        saltBytes[i] = Math.floor(Math.random() * 256);
-      }
-    }
+    // 1. Generate 16-byte cryptographically random salt (never fall back to Math.random)
+    const saltBytes =
+      typeof globalThis !== "undefined" && globalThis.crypto?.getRandomValues
+        ? globalThis.crypto.getRandomValues(new Uint8Array(16))
+        : Crypto.getRandomBytes(16);
     const salt = uint8ArrayToBase64(saltBytes);
 
     // 2. Derive AES-GCM key from PIN and salt
