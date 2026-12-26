@@ -1281,7 +1281,7 @@ async function ingestPendingPasskeys(knownCredIds?: Set<string>) {
   const capturedAccountId = accountUser?.id ?? null;
 
   try {
-    const pending = await getPendingPasskeys();
+    const pending = await getPendingPasskeys(capturedAccountId ?? "");
     if (!pending || pending.length === 0) return;
 
     const acknowledgedIds: string[] = [];
@@ -1356,7 +1356,7 @@ async function ingestPendingPasskeys(knownCredIds?: Set<string>) {
       finalState.isUnlocked &&
       (finalState.accountUser?.id ?? null) === capturedAccountId
     ) {
-      await acknowledgePendingPasskeys(acknowledgedIds);
+      await acknowledgePendingPasskeys(acknowledgedIds, capturedAccountId ?? "");
     }
   } catch (err) {
     console.warn("[VaultStore] Failed to ingest pending passkeys:", err);

@@ -11,7 +11,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { verifyUserToken } from "@/lib/auth/verifyUser";
 import { db } from "@/db";
 import { vaultItems, configStats, userProfiles } from "@/db/schema";
-import { desc, eq, and, sql } from "drizzle-orm";
+import { desc, eq, sql } from "drizzle-orm";
 import { z } from "zod";
 
 // ── Validation schema ──────────────────────────────────────────────────────────
@@ -93,68 +93,52 @@ export async function POST(req: NextRequest) {
 }
 
 export async function DELETE(req: NextRequest) {
+  const { purgeUserAttachmentsOrThrow, StoragePurgeError } = await import("@/lib/purgeUserStorage");
   try {
     const user = await verifyUserToken(req);
 
-    // Verify 24h deletion cooldown has elapsed
-    const [profile] = await db
-      .select({ scheduledDeleteAt: userProfiles.scheduledDeleteAt })
-      .from(userProfiles)
-      .where(eq(userProfiles.userId, user.id));
+    // Serialize cooldown verification, S3 purge, and DB deletion behind a single-user row lock
+    // so concurrent cancellations, reschedules, or attachment uploads cannot race with the wipe.
+    const outcome = await db.transaction(async (tx) => {
+      const [profile] = await tx
+        .select({ scheduledDeleteAt: userProfiles.scheduledDeleteAt })
+        .from(userProfiles)
+        .where(eq(userProfiles.userId, user.id))
+        .for("update");
 
-    if (!profile?.scheduledDeleteAt || new Date() < new Date(profile.scheduledDeleteAt)) {
+      if (!profile?.scheduledDeleteAt || new Date() < new Date(profile.scheduledDeleteAt)) {
+        return "cooldown_not_elapsed" as const;
+      }
+
+      // Remove vault rows and clear schedule inside the locked transaction first; if S3 purge throws,
+      // Postgres rolls back both deletions so the user retains intact rows and cooldown schedule.
+      await tx.delete(vaultItems).where(eq(vaultItems.userId, user.id));
+      await tx
+        .update(userProfiles)
+        .set({ scheduledDeleteAt: null, storageUsedBytes: 0 })
+        .where(eq(userProfiles.userId, user.id));
+
+      await purgeUserAttachmentsOrThrow(user.id);
+      return "wiped" as const;
+    });
+
+    if (outcome === "cooldown_not_elapsed") {
       return NextResponse.json(
         { error: "Vault deletion must be scheduled 24 hours in advance." },
         { status: 403 }
       );
     }
 
-    const expectedSchedule = profile.scheduledDeleteAt;
-
-    // Cooldown elapsed — perform wipe
-    // 1. Purge all encrypted attachments from S3 first; preserve schedule & vault rows if storage fails
-    const { purgeUserAttachmentsOrThrow } = await import("@/lib/purgeUserStorage");
-    try {
-      await purgeUserAttachmentsOrThrow(user.id);
-    } catch (storageErr) {
-      console.error("[DELETE /api/vault/items] Attachment purge failed:", storageErr);
+    return NextResponse.json({ success: true });
+  } catch (err) {
+    if (err instanceof Response) return err;
+    if (err instanceof StoragePurgeError) {
+      console.error("[DELETE /api/vault/items] Attachment purge failed; DB changes rolled back:", err);
       return NextResponse.json(
         { error: "Unable to purge encrypted attachments from storage right now. Your deletion schedule remains active; please retry shortly." },
         { status: 503 }
       );
     }
-
-    // 2. Atomically verify the authorizing schedule was not canceled/replaced before deleting items
-    const wiped = await db.transaction(async (tx) => {
-      const [clearedProfile] = await tx
-        .update(userProfiles)
-        .set({ scheduledDeleteAt: null, storageUsedBytes: 0 })
-        .where(
-          and(
-            eq(userProfiles.userId, user.id),
-            eq(userProfiles.scheduledDeleteAt, expectedSchedule)
-          )
-        )
-        .returning({ userId: userProfiles.userId });
-
-      if (!clearedProfile) {
-        return false;
-      }
-
-      await tx.delete(vaultItems).where(eq(vaultItems.userId, user.id));
-      return true;
-    });
-
-    if (!wiped) {
-      return NextResponse.json(
-        { error: "Vault deletion schedule was canceled or updated; wipe aborted." },
-        { status: 409 }
-      );
-    }
-
-    return NextResponse.json({ success: true });
-  } catch (err) {
-    if (err instanceof Response) return err;
     console.error("[DELETE /api/vault/items]", err);
     return NextResponse.json({ error: "Internal Server Error" }, { status: 500 });
   }

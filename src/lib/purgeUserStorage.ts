@@ -8,6 +8,13 @@ import { vaultAttachments } from "@/db/schema";
 import { eq } from "drizzle-orm";
 import { s3, ATTACHMENTS_BUCKET } from "@/lib/storage";
 
+export class StoragePurgeError extends Error {
+  constructor(cause: unknown) {
+    super("Failed to purge user attachments from object storage", { cause });
+    this.name = "StoragePurgeError";
+  }
+}
+
 function isNoSuchBucketError(err: unknown): boolean {
   if (!err || typeof err !== "object") return false;
   const e = err as { name?: string; Code?: string; code?: string };
@@ -53,6 +60,6 @@ export async function purgeUserAttachmentsOrThrow(userId: string): Promise<void>
     if (existing.length === 0 && isNoSuchBucketError(err)) {
       return;
     }
-    throw err;
+    throw new StoragePurgeError(err);
   }
 }

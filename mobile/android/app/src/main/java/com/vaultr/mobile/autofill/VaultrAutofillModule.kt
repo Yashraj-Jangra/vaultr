@@ -253,9 +253,9 @@ class VaultrAutofillModule(private val reactContext: ReactApplicationContext) :
     }
 
     @ReactMethod
-    fun getPendingPasskeys(promise: Promise) {
+    fun getPendingPasskeys(ownerUserId: String, promise: Promise) {
         try {
-            val pending = AutofillCredentialStore.getPendingPasskeys(reactContext)
+            val pending = AutofillCredentialStore.getPendingPasskeys(reactContext, ownerUserId)
             val array = Arguments.createArray()
             for (item in pending) {
                 val map = Arguments.createMap().apply {
@@ -283,14 +283,14 @@ class VaultrAutofillModule(private val reactContext: ReactApplicationContext) :
     }
 
     @ReactMethod
-    fun acknowledgePendingPasskeys(ids: ReadableArray, promise: Promise) {
+    fun acknowledgePendingPasskeys(ids: ReadableArray, ownerUserId: String, promise: Promise) {
         try {
             val idList = mutableListOf<String>()
             for (i in 0 until ids.size()) {
                 val id = ids.getString(i)
                 if (!id.isNullOrBlank()) idList.add(id)
             }
-            AutofillCredentialStore.acknowledgePendingPasskeys(idList, reactContext)
+            AutofillCredentialStore.acknowledgePendingPasskeys(idList, reactContext, ownerUserId)
             promise.resolve(true)
         } catch (e: Exception) {
             promise.reject("ACK_PENDING_PASSKEYS_ERROR", e.message, e)

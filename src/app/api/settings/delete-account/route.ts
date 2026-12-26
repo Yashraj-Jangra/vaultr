@@ -7,33 +7,41 @@ import { user as userTable, vaultItems, userProfiles } from "@/db/schema";
 import { eq } from "drizzle-orm";
 import { safeError } from "@/lib/safeError";
 import { deleteAvatar } from "@/lib/storage";
-import { purgeUserAttachmentsOrThrow } from "@/lib/purgeUserStorage";
+import { purgeUserAttachmentsOrThrow, StoragePurgeError } from "@/lib/purgeUserStorage";
 
 export async function POST(req: NextRequest) {
   try {
     const user = await verifyUserToken(req);
 
-    // 1. Purge S3 avatar and encrypted attachments first; abort before deleting DB rows if storage fails
+    // Atomically lock user_profiles row, delete DB records, and purge S3 storage inside one transaction
+    // so concurrent uploads block/cascade cleanly and any S3 failure rolls back DB deletion.
     try {
-      await Promise.all([
-        deleteAvatar(user.id),
-        purgeUserAttachmentsOrThrow(user.id),
-      ]);
-    } catch (storageErr) {
-      console.error("[delete-account POST] Storage cleanup failed:", storageErr);
-      return NextResponse.json(
-        { error: "Unable to purge encrypted attachments from storage right now. Your account was not deleted; please retry shortly." },
-        { status: 503 }
-      );
-    }
+      await db.transaction(async (tx) => {
+        await tx
+          .select({ userId: userProfiles.userId })
+          .from(userProfiles)
+          .where(eq(userProfiles.userId, user.id))
+          .for("update");
 
-    // 2. Atomically remove all DB vault rows and the Better Auth user record inside a single transaction
-    //    (cascades sessions, accounts, twoFactor, sessionMeta, supportTickets, vaultAttachments)
-    await db.transaction(async (tx) => {
-      await tx.delete(vaultItems).where(eq(vaultItems.userId, user.id));
-      await tx.delete(userProfiles).where(eq(userProfiles.userId, user.id));
-      await tx.delete(userTable).where(eq(userTable.id, user.id));
-    });
+        await tx.delete(vaultItems).where(eq(vaultItems.userId, user.id));
+        await tx.delete(userProfiles).where(eq(userProfiles.userId, user.id));
+        await tx.delete(userTable).where(eq(userTable.id, user.id));
+
+        await Promise.all([
+          deleteAvatar(user.id),
+          purgeUserAttachmentsOrThrow(user.id),
+        ]);
+      });
+    } catch (txErr) {
+      if (txErr instanceof StoragePurgeError) {
+        console.error("[delete-account POST] Storage cleanup failed; DB changes rolled back:", txErr);
+        return NextResponse.json(
+          { error: "Unable to purge encrypted attachments from storage right now. Your account was not deleted; please retry shortly." },
+          { status: 503 }
+        );
+      }
+      throw txErr;
+    }
 
     const response = NextResponse.json({ success: true });
     response.cookies.set("better-auth.session_token", "", { maxAge: 0, path: "/" });

@@ -183,10 +183,10 @@ export async function isAutofillUnlockPending(): Promise<boolean> {
 }
 
 /** Fetch passkeys created via Android Credential Manager that are awaiting vault encryption & cloud sync. */
-export async function getPendingPasskeys(): Promise<AutofillDataset[]> {
+export async function getPendingPasskeys(ownerUserId: string = ""): Promise<AutofillDataset[]> {
   if (Platform.OS !== "android" || !VaultrAutofillModule?.getPendingPasskeys) return [];
   try {
-    return await VaultrAutofillModule.getPendingPasskeys();
+    return await VaultrAutofillModule.getPendingPasskeys(ownerUserId);
   } catch (err) {
     console.warn("[Autofill] Failed to get pending passkeys:", err);
     return [];
@@ -194,10 +194,10 @@ export async function getPendingPasskeys(): Promise<AutofillDataset[]> {
 }
 
 /** Acknowledge that pending passkeys have been successfully encrypted and saved to the vault. */
-export async function acknowledgePendingPasskeys(ids: string[]): Promise<boolean> {
+export async function acknowledgePendingPasskeys(ids: string[], ownerUserId: string = ""): Promise<boolean> {
   if (Platform.OS !== "android" || !VaultrAutofillModule?.acknowledgePendingPasskeys || ids.length === 0) return true;
   try {
-    return await VaultrAutofillModule.acknowledgePendingPasskeys(ids);
+    return await VaultrAutofillModule.acknowledgePendingPasskeys(ids, ownerUserId);
   } catch (err) {
     console.warn("[Autofill] Failed to acknowledge pending passkeys:", err);
     return false;
