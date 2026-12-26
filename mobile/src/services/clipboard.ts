@@ -15,7 +15,7 @@ let copySequence = 0;
 
 /**
  * Copies text to system clipboard with native OS sensitive flag and background auto-clear
- * without reading clipboard contents back (preventing Android 12+ paste notification toasts).
+ * on Android, and ownership-verified timeout clearing on iOS / fallback platforms.
  */
 export async function copyToClipboardWithAutoClear(text: string): Promise<void> {
   if (text === undefined || text === null) return;
@@ -53,7 +53,11 @@ export async function copyToClipboardWithAutoClear(text: string): Promise<void> 
     activeClearTimer = setTimeout(async () => {
       if (copySequence !== currentSeq) return;
       try {
-        await Clipboard.setStringAsync("");
+        // Verify clipboard still holds what VaultR copied so newer external copies survive
+        const currentClipboard = await Clipboard.getStringAsync();
+        if (currentClipboard === text) {
+          await Clipboard.setStringAsync("");
+        }
       } catch {
         // ignore
       }

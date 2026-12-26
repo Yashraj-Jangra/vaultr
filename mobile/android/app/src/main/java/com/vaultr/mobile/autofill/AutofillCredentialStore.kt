@@ -8,6 +8,7 @@ import androidx.security.crypto.MasterKey
 import org.json.JSONArray
 import org.json.JSONObject
 import java.net.URI
+import java.security.GeneralSecurityException
 
 data class AutofillItem(
     val id: String,
@@ -35,6 +36,7 @@ object AutofillCredentialStore {
     private const val KEY_UNLOCKED_AT = "vaultr_autofill_unlocked_at"
     private const val KEY_TIMEOUT_MS = "vaultr_autofill_timeout_ms"
     private const val DEFAULT_TIMEOUT_MS = 5 * 60 * 1000L // 5 minutes default
+    private const val IMMEDIATE_HANDOFF_MAX_MS = 30 * 1000L // bounded single-flow handoff window for 0-min lock
 
     private val MULTI_TENANT_SUFFIXES = setOf(
         "github.io",
@@ -97,10 +99,19 @@ object AutofillCredentialStore {
 
     fun initialize(context: Context) {
         try {
-            wipeLegacyPlaintextPrefs(context)
+            migrateAndWipeLegacyPlaintextPrefs(context)
             val prefs = getPrefs(context)
             lastUnlockedAt = prefs.getLong(KEY_UNLOCKED_AT, 0L)
             autoLockTimeoutMs = prefs.getLong(KEY_TIMEOUT_MS, DEFAULT_TIMEOUT_MS)
+
+            // Immediate lock (0ms) sessions never survive cold starts or persist across processes
+            if (autoLockTimeoutMs == 0L) {
+                val elapsedImmediate = if (lastUnlockedAt > 0L) System.currentTimeMillis() - lastUnlockedAt else Long.MAX_VALUE
+                if (cachedItems.isEmpty() || lastUnlockedAt == 0L || elapsedImmediate >= IMMEDIATE_HANDOFF_MAX_MS) {
+                    lockSession(context)
+                }
+                return
+            }
 
             // If never unlocked or auto-lock timeout has expired, mark memory cache locked (do not wipe stored credentials)
             if (lastUnlockedAt == 0L) {
@@ -129,12 +140,24 @@ object AutofillCredentialStore {
         }
     }
 
+    fun isImmediateLock(): Boolean = autoLockTimeoutMs == 0L
+
     fun isVaultLocked(): Boolean {
         return isVaultLockedInternal()
     }
 
     private fun isVaultLockedInternal(): Boolean {
         if (lastUnlockedAt == 0L) return true
+        if (autoLockTimeoutMs == 0L) {
+            val elapsed = System.currentTimeMillis() - lastUnlockedAt
+            if (elapsed >= IMMEDIATE_HANDOFF_MAX_MS || elapsed < 0L) {
+                Log.d(TAG, "Immediate lock handoff window elapsed ($elapsed ms). Vault is locked.")
+                cachedItems = emptyList()
+                lastUnlockedAt = 0L
+                return true
+            }
+            return false
+        }
         if (autoLockTimeoutMs > 0L && lastUnlockedAt > 0L) {
             val elapsed = System.currentTimeMillis() - lastUnlockedAt
             if (elapsed >= autoLockTimeoutMs) {
@@ -150,12 +173,20 @@ object AutofillCredentialStore {
     fun unlockVault(context: Context): Boolean {
         try {
             val prefs = getPrefs(context)
+            autoLockTimeoutMs = prefs.getLong(KEY_TIMEOUT_MS, DEFAULT_TIMEOUT_MS)
             val raw = prefs.getString(KEY_CREDENTIALS, null)
             if (!raw.isNullOrBlank()) {
                 cachedItems = parseJson(raw)
                 lastUnlockedAt = System.currentTimeMillis()
-                prefs.edit().putLong(KEY_UNLOCKED_AT, lastUnlockedAt).apply()
-                Log.d(TAG, "Unlocked vault with ${cachedItems.size} credentials via native unlock")
+                // Immediate lock sessions are held strictly in memory for the active native flow
+                val editor = prefs.edit()
+                if (autoLockTimeoutMs == 0L) {
+                    editor.remove(KEY_UNLOCKED_AT)
+                } else {
+                    editor.putLong(KEY_UNLOCKED_AT, lastUnlockedAt)
+                }
+                editor.apply()
+                Log.d(TAG, "Unlocked vault with ${cachedItems.size} credentials via native unlock (timeout=${autoLockTimeoutMs}ms)")
                 return true
             }
         } catch (e: Exception) {
@@ -217,11 +248,15 @@ object AutofillCredentialStore {
 
             val mergedJson = serializeToJson(incomingItems)
             val prefs = getPrefs(context)
-            prefs.edit()
+            val editor = prefs.edit()
                 .putString(KEY_CREDENTIALS, mergedJson)
-                .putLong(KEY_UNLOCKED_AT, lastUnlockedAt)
                 .putLong(KEY_TIMEOUT_MS, autoLockTimeoutMs)
-                .apply()
+            if (autoLockTimeoutMs == 0L) {
+                editor.remove(KEY_UNLOCKED_AT)
+            } else {
+                editor.putLong(KEY_UNLOCKED_AT, lastUnlockedAt)
+            }
+            editor.apply()
             Log.d(TAG, "Successfully synced ${incomingItems.size} credentials (including ${pending.size} pending). Timeout: ${autoLockTimeoutMs}ms")
         } catch (e: Exception) {
             Log.e(TAG, "Failed to sync credentials", e)
@@ -249,8 +284,10 @@ object AutofillCredentialStore {
             prefs.edit()
                 .remove(KEY_CREDENTIALS)
                 .remove(KEY_UNLOCKED_AT)
-                .apply()
-            Log.d(TAG, "Wiped autofill credential store")
+                .remove(KEY_PENDING_LOGINS)
+                .remove(KEY_PENDING_PASSKEYS)
+                .commit()
+            Log.d(TAG, "Wiped autofill credential store and pending queues")
         } catch (e: Exception) {
             Log.e(TAG, "Failed to clear credentials", e)
         }
@@ -312,7 +349,7 @@ object AutofillCredentialStore {
             } else if (cleanPkg != null) {
                 // Native Android app target: require explicit androidapp:<package> or verified PACKAGE_DOMAIN_MAP
                 if (item.domain?.lowercase()?.startsWith("androidapp:") == true) {
-                    val pkg = item.domain.removePrefix("androidapp:").removePrefix("ANDROIDAPP:").trim()
+                    val pkg = item.domain.substringAfter(":").removePrefix("//").trim()
                     if (pkg.equals(cleanPkg, ignoreCase = true)) {
                         matched = true
                     }
@@ -337,7 +374,7 @@ object AutofillCredentialStore {
                 if (!matched) {
                     for (u in item.urls) {
                         if (u.lowercase().startsWith("androidapp:")) {
-                            val pkg = u.substringAfter(":").trim()
+                            val pkg = u.substringAfter(":").removePrefix("//").trim()
                             if (pkg.equals(cleanPkg, ignoreCase = true)) {
                                 matched = true
                                 break
@@ -637,28 +674,32 @@ object AutofillCredentialStore {
         }
     }
 
-    fun savePendingLogin(item: AutofillItem, context: Context) {
-        try {
+    fun savePendingLogin(item: AutofillItem, context: Context): Boolean {
+        return try {
             val prefs = getPrefs(context)
             val raw = prefs.getString(KEY_PENDING_LOGINS, null)
             val pending = (if (!raw.isNullOrBlank()) parseJson(raw) else emptyList()).toMutableList()
             val idx = pending.indexOfFirst {
                 (it.domain ?: "").equals(item.domain ?: "", ignoreCase = true) &&
-                it.username.equals(item.username, ignoreCase = true)
+                it.username == item.username
             }
             if (idx != -1) {
                 pending[idx] = item
             } else {
                 pending.add(item)
             }
-            prefs.edit().putString(KEY_PENDING_LOGINS, serializeToJson(pending)).apply()
+            val savedPending = prefs.edit().putString(KEY_PENDING_LOGINS, serializeToJson(pending)).commit()
+            if (!savedPending) {
+                Log.e(TAG, "Failed to commit pending login to EncryptedSharedPreferences")
+                return false
+            }
 
             // Also make available in active cache immediately when unlocked
             if (!isVaultLocked()) {
                 val mutable = cachedItems.toMutableList()
                 val cacheIdx = mutable.indexOfFirst {
                     (it.domain ?: "").equals(item.domain ?: "", ignoreCase = true) &&
-                    it.username.equals(item.username, ignoreCase = true)
+                    it.username == item.username
                 }
                 if (cacheIdx != -1) {
                     mutable[cacheIdx] = mutable[cacheIdx].copy(password = item.password)
@@ -666,11 +707,13 @@ object AutofillCredentialStore {
                     mutable.add(item)
                 }
                 cachedItems = mutable
-                prefs.edit().putString(KEY_CREDENTIALS, serializeToJson(mutable)).apply()
+                prefs.edit().putString(KEY_CREDENTIALS, serializeToJson(mutable)).commit()
             }
             Log.d(TAG, "Queued pending login for sync: ${item.username} on ${item.domain}")
+            true
         } catch (e: Exception) {
             Log.e(TAG, "Failed to queue pending login", e)
+            false
         }
     }
 
@@ -783,6 +826,55 @@ object AutofillCredentialStore {
         return list
     }
 
+    private fun migrateAndWipeLegacyPlaintextPrefs(context: Context) {
+        try {
+            val appCtx = context.applicationContext
+            val legacyPrefs = appCtx.getSharedPreferences(LEGACY_PREFS_NAME, Context.MODE_PRIVATE)
+            val legacyPending = legacyPrefs.getString(KEY_PENDING_PASSKEYS, null)
+            val legacyCredentials = legacyPrefs.getString(KEY_CREDENTIALS, null)
+            val hasLegacyTimeout = legacyPrefs.contains(KEY_TIMEOUT_MS)
+
+            if (!legacyPending.isNullOrBlank() || !legacyCredentials.isNullOrBlank() || hasLegacyTimeout) {
+                val encPrefs = getPrefs(appCtx)
+                val editor = encPrefs.edit()
+
+                if (!legacyPending.isNullOrBlank()) {
+                    val existingPending = encPrefs.getString(KEY_PENDING_PASSKEYS, null)
+                        ?.takeIf { it.isNotBlank() }?.let { parseJson(it) } ?: emptyList()
+                    val mergedPending = existingPending.toMutableList()
+                    for (legacyItem in parseJson(legacyPending)) {
+                        val normCredId = normalizeCredentialId(legacyItem.passkeyCredentialId)
+                        val exists = mergedPending.any {
+                            it.id == legacyItem.id ||
+                                (!normCredId.isNullOrBlank() && normalizeCredentialId(it.passkeyCredentialId) == normCredId)
+                        }
+                        if (!exists) {
+                            mergedPending.add(legacyItem)
+                        }
+                    }
+                    editor.putString(KEY_PENDING_PASSKEYS, serializeToJson(mergedPending))
+                }
+
+                if (!legacyCredentials.isNullOrBlank() && encPrefs.getString(KEY_CREDENTIALS, null).isNullOrBlank()) {
+                    editor.putString(KEY_CREDENTIALS, legacyCredentials)
+                }
+
+                if (hasLegacyTimeout && !encPrefs.contains(KEY_TIMEOUT_MS)) {
+                    editor.putLong(KEY_TIMEOUT_MS, legacyPrefs.getLong(KEY_TIMEOUT_MS, DEFAULT_TIMEOUT_MS))
+                }
+
+                if (!editor.commit()) {
+                    Log.w(TAG, "Legacy plaintext autofill migration commit failed; retaining legacy file for retry")
+                    return
+                }
+            }
+
+            wipeLegacyPlaintextPrefs(appCtx)
+        } catch (e: Exception) {
+            Log.w(TAG, "Legacy plaintext autofill migration failed", e)
+        }
+    }
+
     private fun wipeLegacyPlaintextPrefs(context: Context) {
         try {
             val appCtx = context.applicationContext
@@ -800,6 +892,21 @@ object AutofillCredentialStore {
             cachedEncryptedPrefs?.let { return it }
             val appCtx = context.applicationContext
             return try {
+                val masterKey = MasterKey.Builder(appCtx)
+                    .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
+                    .build()
+                EncryptedSharedPreferences.create(
+                    appCtx,
+                    PREFS_NAME,
+                    masterKey,
+                    EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
+                    EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM
+                ).also { cachedEncryptedPrefs = it }
+            } catch (e: GeneralSecurityException) {
+                Log.w(TAG, "Keystore key invalidated or unreadable, resetting corrupted encrypted store", e)
+                if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.N) {
+                    appCtx.deleteSharedPreferences(PREFS_NAME)
+                }
                 val masterKey = MasterKey.Builder(appCtx)
                     .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
                     .build()

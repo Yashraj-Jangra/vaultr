@@ -44,18 +44,19 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const ipRl = rateLimit(`schedule_delete_post:ip:${clientIp}`, {
-      limit: RATE_LIMIT_OPTIONS.limit * 2,
-      windowMs: RATE_LIMIT_OPTIONS.windowMs,
-    });
-    const headers = getRateLimitHeaders(userRl);
-
-    if (!ipRl.success) {
-      return NextResponse.json(
-        { error: "Too many schedule deletion requests. Please wait." },
-        { status: 429, headers: getRateLimitHeaders(ipRl) }
-      );
+    if (clientIp) {
+      const ipRl = rateLimit(`schedule_delete_post:ip:${clientIp}`, {
+        limit: RATE_LIMIT_OPTIONS.limit * 2,
+        windowMs: RATE_LIMIT_OPTIONS.windowMs,
+      });
+      if (!ipRl.success) {
+        return NextResponse.json(
+          { error: "Too many schedule deletion requests. Please wait." },
+          { status: 429, headers: getRateLimitHeaders(ipRl) }
+        );
+      }
     }
+    const headers = getRateLimitHeaders(userRl);
 
     let body: { confirm?: unknown } | null = null;
     try {
@@ -82,6 +83,7 @@ export async function POST(req: NextRequest) {
       });
 
     // Send warning email if SMTP is configured
+    let emailDispatched = false;
     try {
       const conn = await createTransporter();
       if (conn && user.email) {
@@ -114,6 +116,7 @@ export async function POST(req: NextRequest) {
           text: `Vault Deletion Scheduled.\n\nAll data in your Vaultr vault is scheduled for permanent deletion in 24 hours (${scheduledDeleteAt.toUTCString()}).\n\nIf you did not request this, please sign in immediately and cancel the deletion from Settings -> Data: ${cancelUrl}`,
           attachments: getBrandLogoAttachment(),
         });
+        emailDispatched = true;
       }
     } catch (emailErr) {
       console.error("[schedule-delete POST] Failed to send email alert:", emailErr);
@@ -122,6 +125,7 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({
       success: true,
       scheduledDeleteAt: scheduledDeleteAt.toISOString(),
+      emailDispatched,
     }, { headers });
   } catch (err) {
     if (err instanceof Response) return err;

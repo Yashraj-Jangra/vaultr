@@ -81,7 +81,7 @@ export function openAutofillSettings(): void {
   if (Platform.OS !== "android" || !VaultrAutofillModule) return;
   try {
     VaultrAutofillModule.openSettings();
-  } catch {}
+  } catch { }
 }
 
 /** Open Android Settings screen to configure Credential Manager / Passkeys provider (Android 14+). */
@@ -103,7 +103,7 @@ export function openAccessibilitySettings(): void {
   if (Platform.OS !== "android" || !VaultrAutofillModule) return;
   try {
     VaultrAutofillModule.openAccessibilitySettings();
-  } catch {}
+  } catch { }
 }
 
 /** Sync decrypted credentials with Android Autofill Service native store. */
@@ -133,7 +133,7 @@ export async function lockAutofillSession(): Promise<void> {
   if (Platform.OS !== "android" || !VaultrAutofillModule?.lockSession) return;
   try {
     await VaultrAutofillModule.lockSession();
-  } catch {}
+  } catch { }
 }
 
 /** Copy sensitive value with Android EXTRA_IS_SENSITIVE flag and background AlarmManager auto-clear. */
@@ -248,12 +248,26 @@ export async function generateNativePasskey(
   }
 }
 
+const AUTOFILL_HANDOFF_GRACE_MS = 5000;
+let autofillHandoffSuppressUntil = 0;
+
+/** Consume one-shot suppression if MainActivity just backgrounded to hand off to AutofillSearchActivity. */
+export async function isAutofillHandoffActive(): Promise<boolean> {
+  if (Date.now() <= autofillHandoffSuppressUntil) {
+    autofillHandoffSuppressUntil = 0;
+    return true;
+  }
+  return isAutofillUnlockPending();
+}
+
 /** Finish the autofill unlock sequence, return to the autofill search sheet, and minimize Vaultr. */
 export async function finishAutofillUnlock(): Promise<void> {
   if (Platform.OS !== "android" || !VaultrAutofillModule?.finishAutofillUnlock) return;
+  autofillHandoffSuppressUntil = Date.now() + AUTOFILL_HANDOFF_GRACE_MS;
   try {
     await VaultrAutofillModule.finishAutofillUnlock();
   } catch (err) {
+    autofillHandoffSuppressUntil = 0;
     console.warn("[Autofill] Failed to finish autofill unlock:", err);
   }
 }

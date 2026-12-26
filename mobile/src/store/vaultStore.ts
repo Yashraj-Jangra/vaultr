@@ -453,6 +453,7 @@ export const useVaultStore = create<VaultState>((set, get) => ({
   },
 
   signOutAccount: async () => {
+    syncSessionGen += 1;
     const { serverUrl, accountToken, accountUser } = get();
     if (serverUrl && accountToken) {
       const cleanUrl = serverUrl.replace(/\/+$/, "");
@@ -650,6 +651,7 @@ export const useVaultStore = create<VaultState>((set, get) => ({
   },
 
   lock: () => {
+    syncSessionGen += 1;
     // 🛡️ Invalidate native unlocked state while keeping encrypted cached credentials
     // so Android Autofill / Credential Manager require fresh biometric unlock.
     lockAutofillSession().catch(() => {});
@@ -1323,63 +1325,81 @@ async function ingestPendingPasskeys(knownCredIds?: Set<string>) {
   }
 }
 
+let syncSessionGen = 0;
+let ingestLoginsInFlight: Promise<void> | null = null;
+
+function buildLoginSignature(domain: string | undefined, username: string | undefined, password: string): string {
+  const domainNorm = (domain || "").trim().toLowerCase();
+  const userExact = (username || "").trim();
+  return JSON.stringify([domainNorm, userExact, password]);
+}
+
 /** Ingests any logins captured by Android Autofill SaveRequest, encrypts them, and saves to vault. */
-async function ingestPendingLogins(knownLoginSignatures?: Set<string>) {
-  const { cryptoKey, isOnline } = useVaultStore.getState();
-  if (!cryptoKey || !isOnline) return;
-
-  try {
-    const pending = await getPendingLogins();
-    if (!pending || pending.length === 0) return;
-
-    const acknowledgedIds: string[] = [];
-
-    for (const entry of pending) {
-      if (!entry.password) continue;
-      const domainNorm = (entry.domain || "").trim().toLowerCase();
-      const userNorm = (entry.username || "").trim().toLowerCase();
-      const sig = `${domainNorm}::${userNorm}::${entry.password}`;
-
-      if (knownLoginSignatures?.has(sig)) {
-        acknowledgedIds.push(entry.id);
-        continue;
-      }
-
-      const rawDomain = (entry.domain || "").trim();
-      const isAndroidApp = rawDomain.toLowerCase().startsWith("androidapp:");
-      const url = rawDomain && !isAndroidApp
-        ? (rawDomain.startsWith("http://") || rawDomain.startsWith("https://") ? rawDomain : `https://${rawDomain}`)
-        : "";
-      const name = entry.name || (isAndroidApp ? rawDomain.slice("androidapp:".length) : rawDomain) || "Saved Login";
-
-      try {
-        const created = await useVaultStore.getState().createItem({
-          name,
-          template: "login",
-          domain: rawDomain || undefined,
-          unencryptedPayload: {
-            name,
-            template: "login" as Template,
-            username: entry.username || "",
-            password: entry.password,
-            url,
-          },
-        });
-        if (created && created.id) {
-          acknowledgedIds.push(entry.id);
-          knownLoginSignatures?.add(sig);
-        }
-      } catch (createErr) {
-        console.warn("[VaultStore] Failed to save pending autofill login:", createErr);
-      }
-    }
-
-    if (acknowledgedIds.length > 0) {
-      await acknowledgePendingLogins(acknowledgedIds);
-    }
-  } catch (err) {
-    console.warn("[VaultStore] Failed to ingest pending logins:", err);
+async function ingestPendingLogins(knownLoginSignatures?: Set<string>): Promise<void> {
+  if (ingestLoginsInFlight) {
+    return ingestLoginsInFlight;
   }
+
+  const run = async () => {
+    const { cryptoKey, isOnline } = useVaultStore.getState();
+    if (!cryptoKey || !isOnline) return;
+
+    try {
+      const pending = await getPendingLogins();
+      if (!pending || pending.length === 0) return;
+
+      const acknowledgedIds: string[] = [];
+
+      for (const entry of pending) {
+        if (!entry.password) continue;
+        const sig = buildLoginSignature(entry.domain, entry.username, entry.password);
+
+        if (knownLoginSignatures?.has(sig)) {
+          acknowledgedIds.push(entry.id);
+          continue;
+        }
+
+        const rawDomain = (entry.domain || "").trim();
+        const isAndroidApp = rawDomain.toLowerCase().startsWith("androidapp:");
+        const url = rawDomain && !isAndroidApp
+          ? (rawDomain.startsWith("http://") || rawDomain.startsWith("https://") ? rawDomain : `https://${rawDomain}`)
+          : "";
+        const name = entry.name || (isAndroidApp ? rawDomain.slice("androidapp:".length) : rawDomain) || "Saved Login";
+
+        try {
+          const created = await useVaultStore.getState().createItem({
+            name,
+            template: "login",
+            domain: rawDomain || undefined,
+            unencryptedPayload: {
+              name,
+              template: "login" as Template,
+              username: entry.username || "",
+              password: entry.password,
+              url,
+            },
+          });
+          if (created && created.id) {
+            acknowledgedIds.push(entry.id);
+            knownLoginSignatures?.add(sig);
+          }
+        } catch (createErr) {
+          console.warn("[VaultStore] Failed to save pending autofill login:", createErr);
+        }
+      }
+
+      if (acknowledgedIds.length > 0) {
+        await acknowledgePendingLogins(acknowledgedIds);
+      }
+    } catch (err) {
+      console.warn("[VaultStore] Failed to ingest pending logins:", err);
+    }
+  };
+
+  ingestLoginsInFlight = run().finally(() => {
+    ingestLoginsInFlight = null;
+  });
+  return ingestLoginsInFlight;
 }
 
 /** Decrypts active login entries in background and syncs credentials to native AutofillCredentialStore. */
@@ -1387,6 +1407,7 @@ async function syncAutofillStore() {
   const { items, cryptoKey } = useVaultStore.getState();
   if (!cryptoKey) return;
 
+  const sessionGen = syncSessionGen;
   const timeoutStr = await AsyncStorage.getItem("vaultr_auto_lock_timeout");
   const parsedTimeout = timeoutStr !== null ? Number.parseInt(timeoutStr, 10) : Number.NaN;
   const timeoutMinutes = Number.isNaN(parsedTimeout) ? 5 : parsedTimeout;
@@ -1434,9 +1455,7 @@ async function syncAutofillStore() {
         }
 
         if (p.password) {
-          knownLoginSignatures.add(
-            `${(domain || "").trim().toLowerCase()}::${(p.username || "").trim().toLowerCase()}::${p.password}`
-          );
+          knownLoginSignatures.add(buildLoginSignature(domain, p.username, p.password));
         }
 
         datasets.push({
@@ -1461,6 +1480,12 @@ async function syncAutofillStore() {
   // Ingest passkeys and saved logins captured natively while app was idle
   await ingestPendingPasskeys(knownPasskeyCredIds);
   await ingestPendingLogins(knownLoginSignatures);
+
+  // Abort publishing to native autofill if vault locked/changed session while awaiting ingestion
+  const latestState = useVaultStore.getState();
+  if (sessionGen !== syncSessionGen || !latestState.isUnlocked || !latestState.cryptoKey) {
+    return;
+  }
 
   await syncAutofillCredentials(datasets, timeoutMinutes);
 }

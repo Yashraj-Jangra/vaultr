@@ -8,7 +8,7 @@
   - `.coderabbit.yaml`: Configured CodeRabbit v2 with `path_instructions` per workspace (`packages/core/**`, `src/app/api/**`, `src/lib/auth/**`, `src/**`, `extension/**`, `mobile/src/**`, `mobile/android/**`) plus `eslint`, `gitleaks`, `semgrep`, `actionlint`, and `yamllint`.
   - `.github/hiero-bot.yml` & `.github/reviewers.yml`: Configured Hydra Maintainer (`hydra-maintainer` / `AnthropicBots/hiero-bot-py`) for onboarding, quality gates (`require_linked_issue: true`, `allowed_branch_pattern` covering `dev`, typed branches, and `dependabot/`), PR health signals, PR size labels (`size: S/M/L/XL`), and milestone progression, with `ai_review` and auto-stale closure disabled by default to avoid noise.
   - `.github/workflows/ci.yml` & `.github/workflows/codeql.yml`: Added TypeScript verification (`packages/core`, root, `mobile`), Webpack extension build, Next.js build verification, advisory ESLint check (`continue-on-error: true` until `#61`), TruffleHog secret scanning, enforced PR dependency vulnerability review, and CodeQL JS/TS SAST.
-  - `.github/dependabot.yml`: Configured grouped weekly updates targeting `dev` (`npm-minor-and-patch`, `android-gradle-updates`, `github-actions`, `docker`) with major-jump ignores for `expo*`, `react-native*`, `react*`, `next`, `typescript`, and Docker `node`; closed noisy major PRs `#68`, `#70`, `#71`, `#73`.
+  - `.github/dependabot.yml`: Configured grouped weekly updates targeting `dev` (`npm-minor-and-patch`, `android-gradle-updates`, `github-actions`) plus ungrouped `docker` updates with major-version ignores for `expo*`, `react-native*`, `react`, `react-dom`, `next`, `typescript`, and Docker `node`; closed noisy major PRs `#68`, `#70`, `#71`, `#73`.
 - **Open-Source Governance & Rules**:
   - Added `LICENSE` (MIT matching `README.md`), `SECURITY.md`, `CONTRIBUTING.md`, `CODE_OF_CONDUCT.md`, `.github/PULL_REQUEST_TEMPLATE.md`, `.github/ISSUE_TEMPLATE/` (`bug_report.yml`, `feature_request.yml`, `config.yml`), and synchronized repository labels.
   - Updated `AGENTS.md` with **GitHub Issue Tracking & Synchronization** and **Open-Source Maintenance & Governance** rules.
@@ -17,7 +17,7 @@
 ### 🔜 What's Planned Next
 - **CI / Dependabot Housekeeping**:
   - Push `dev` and merge `.github/dependabot.yml` / `.github/workflows/ci.yml` updates into `main` so Dependabot adopts the grouped config and PR dependency review runs blocking.
-  - Triage remaining safe Dependabot PRs targeting `dev` (`#64`–`#67`, `#69`, `#72`, `#74`–`#80`), testing native Android (`#67`, `#74`, `#76`, `#80`) locally with `npm run build:android` before merging.
+  - Triage remaining safe Dependabot PRs targeting `dev` (`#64`–`#67`, `#69`, `#72`, `#74`–`#80`), testing native Android (`#67`, `#74`, `#76`, `#80`) locally with `npm run build:android --workspace=@vaultr/mobile` before merging.
   - Install **Hydra Maintainer** (`github.com/marketplace/hydra-maintainer`) if not yet enabled in repository integrations.
 - **P0 Fixes (`#25`–`#33`, `#34`, `#29`)**:
   - Address `/api/auth/mobile-callback` XSS/open redirect (`#25`), extension `innerHTML` sanitization (`#26`), Android `EncryptedSharedPreferences` + manifest hardening + `onSaveRequest` (`#27`, `#28`, `#34`), Web Schedule Deletion/Delete Account (`#32`, `#33`), and Admin DB token redaction (`#29`).

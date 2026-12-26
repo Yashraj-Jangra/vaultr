@@ -198,8 +198,18 @@ class AutofillSearchActivity : Activity() {
         }
     }
 
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) {
+            ClipboardHelper.flushPendingClear(applicationContext)
+        }
+    }
+
     override fun onDestroy() {
         super.onDestroy()
+        if (isFinishing && !VaultrAutofillModule.isAutofillUnlockPending && AutofillCredentialStore.isImmediateLock()) {
+            AutofillCredentialStore.lockSession(applicationContext)
+        }
         try {
             unregisterReceiver(unlockReceiver)
         } catch (_: Exception) {}

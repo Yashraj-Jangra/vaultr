@@ -206,16 +206,16 @@ class VaultrAccessibilityService : AccessibilityService() {
         val target = domain ?: pkg
         AutofillCredentialStore.initialize(applicationContext)
         if (AutofillCredentialStore.isVaultLocked()) {
-            hideSuggestionOverlay()
+            showSuggestionOverlay(pkg, domain, null, isLocked = true)
             return
         }
         val matches = AutofillCredentialStore.findMatches(domain, pkg)
         val match = matches.firstOrNull()
 
-        showSuggestionOverlay(pkg, domain, match)
+        showSuggestionOverlay(pkg, domain, match, isLocked = false)
     }
 
-    private fun showSuggestionOverlay(pkg: String, domain: String?, match: AutofillItem?) {
+    private fun showSuggestionOverlay(pkg: String, domain: String?, match: AutofillItem?, isLocked: Boolean = false) {
         hideSuggestionOverlay()
 
         try {
@@ -242,8 +242,9 @@ class VaultrAccessibilityService : AccessibilityService() {
             }
             pillLayout.addView(iconView)
 
-            // 2. Suggestion Label
+            // 2. Suggestion Label (never leak credentials when locked)
             val labelText = when {
+                isLocked -> "Unlock VaultR to autofill"
                 match != null -> "Autofill ${match.username.ifBlank { match.name }}"
                 !domain.isNullOrBlank() -> "Autofill with VaultR"
                 else -> "Autofill with VaultR"
@@ -276,11 +277,14 @@ class VaultrAccessibilityService : AccessibilityService() {
             }
             pillLayout.addView(closeBtn)
 
-            // Tapping the pill body opens AutofillSearchActivity directly over the active app
+            // Tapping the pill body opens AutofillSearchActivity (or unlock flow when locked)
             pillLayout.setOnClickListener {
                 val intent = Intent(this@VaultrAccessibilityService, AutofillSearchActivity::class.java).apply {
                     flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
                     putExtra("EXTRA_IS_AUTOFILL_REQUEST", true)
+                    if (isLocked) {
+                        putExtra("EXTRA_IS_UNLOCK_REQUEST", true)
+                    }
                     putExtra("EXTRA_WEB_DOMAIN", domain)
                     putExtra("EXTRA_PACKAGE_NAME", pkg)
                 }

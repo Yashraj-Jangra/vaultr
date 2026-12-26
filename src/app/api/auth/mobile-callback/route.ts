@@ -1,6 +1,7 @@
 export const runtime = "nodejs";
 
 import { NextRequest, NextResponse } from "next/server";
+import { z } from "zod";
 
 /**
  * GET /api/auth/mobile-callback
@@ -15,6 +16,14 @@ import { NextRequest, NextResponse } from "next/server";
  * allowing WebBrowser.openAuthSessionAsync to intercept the result.
  */
 const DEFAULT_APP_CALLBACK = "vaultr://auth-callback";
+
+const mobileCallbackQuerySchema = z.object({
+  code: z.string().optional().default(""),
+  id_token: z.string().optional().default(""),
+  error: z.string().optional().default(""),
+  error_description: z.string().optional().default(""),
+  state: z.string().optional().default(""),
+});
 
 function escapeHtmlAttr(value: string): string {
   return value
@@ -57,12 +66,28 @@ function parseSafeMobileCallback(rawState: string): URL {
 export async function GET(req: NextRequest) {
   try {
     const searchParams = req.nextUrl.searchParams;
-    const code = searchParams.get("code") || "";
-    const idToken = searchParams.get("id_token") || "";
-    const error = searchParams.get("error_description") || searchParams.get("error") || "";
+    const rawQuery = {
+      code: searchParams.get("code") ?? undefined,
+      id_token: searchParams.get("id_token") ?? undefined,
+      error: searchParams.get("error") ?? undefined,
+      error_description: searchParams.get("error_description") ?? undefined,
+      state: searchParams.get("state") ?? undefined,
+    };
+
+    const parsedQuery = mobileCallbackQuerySchema.safeParse(rawQuery);
+    const {
+      code,
+      id_token: idToken,
+      error: errCode,
+      error_description: errorDesc,
+      state: rawState,
+    } = parsedQuery.success
+      ? parsedQuery.data
+      : { code: "", id_token: "", error: "", error_description: "", state: "" };
+
+    const error = errorDesc || errCode;
 
     // Validate the app's return URI strictly using URL parsing before redirecting
-    const rawState = searchParams.get("state") || "";
     const parsedTarget = parseSafeMobileCallback(rawState);
 
     if (code) parsedTarget.searchParams.set("code", code);

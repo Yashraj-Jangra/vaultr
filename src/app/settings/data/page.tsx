@@ -589,7 +589,12 @@ export default function DataSettingsPage() {
       if (!res.ok) throw new Error(data.error || "Failed to schedule deletion");
 
       setScheduledDeleteAt(data.scheduledDeleteAt);
-      setDeleteMsg({ text: "Vault deletion scheduled. An alert email was dispatched.", ok: true });
+      setDeleteMsg({
+        text: data.emailDispatched
+          ? "Vault deletion scheduled. An alert email was dispatched."
+          : "Vault deletion scheduled. No alert email was sent (SMTP is not configured or delivery failed).",
+        ok: true,
+      });
       setDeleteConfirm("");
       setMasterPasswordInput("");
     } catch (err: any) {
@@ -801,7 +806,7 @@ export default function DataSettingsPage() {
                       <p className="text-[12px] text-amber-400/80 leading-relaxed">
                         {new Date() >= new Date(scheduledDeleteAt)
                           ? "The 24-hour waiting period has completed. You may now permanently wipe all vault data."
-                          : `Scheduled for ${new Date(scheduledDeleteAt).toLocaleString()}. An alert email was dispatched. You can cancel this request anytime before the timer completes.`}
+                          : `Scheduled for ${new Date(scheduledDeleteAt).toLocaleString()}. An email notification was requested if SMTP is configured. You can cancel this request anytime before the timer completes.`}
                       </p>
                     </div>
                   </div>

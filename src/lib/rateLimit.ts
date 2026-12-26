@@ -55,33 +55,58 @@ function isValidIpToken(value: string | undefined | null): value is string {
 }
 
 /**
- * Extracts the client IP address from trusted reverse-proxy headers before falling back
- * to the rightmost forwarded hop, avoiding trivial leftmost `X-Forwarded-For` spoofing.
+ * Extracts a verified client IP address only when socket metadata is present or when an
+ * explicit `TRUSTED_PROXY` boundary (`cloudflare`, `vercel`, `traefik`, `nginx`, `true`)
+ * is configured. Returns `null` when unavailable so unrelated direct users never share
+ * a fake `"127.0.0.1"` rate-limit bucket.
  */
-export function getClientIp(req: NextRequest | Headers): string {
+export function getClientIp(req: NextRequest | Headers): string | null {
   const headers = req instanceof Headers ? req : req.headers;
-  const directProxyCandidates = [
-    headers.get("cf-connecting-ip"),
-    headers.get("x-real-ip"),
-    headers.get("x-vercel-forwarded-for")?.split(",").pop(),
-  ];
+  const trustedProxy = process.env.TRUSTED_PROXY?.trim().toLowerCase() || "";
 
-  for (const candidate of directProxyCandidates) {
-    if (isValidIpToken(candidate)) {
-      return candidate.trim();
+  if (trustedProxy === "cloudflare") {
+    const cfIp = headers.get("cf-connecting-ip");
+    if (isValidIpToken(cfIp)) return cfIp.trim();
+  } else if (trustedProxy === "vercel") {
+    const vercelIp = headers.get("x-vercel-forwarded-for")?.split(",").pop();
+    if (isValidIpToken(vercelIp)) return vercelIp.trim();
+  } else if (trustedProxy === "traefik") {
+    const forwarded = headers.get("x-forwarded-for");
+    if (forwarded) {
+      const leftmost = forwarded.split(",")[0]?.trim();
+      if (isValidIpToken(leftmost)) return leftmost;
+    }
+    const realIp = headers.get("x-real-ip");
+    if (isValidIpToken(realIp)) return realIp.trim();
+  } else if (trustedProxy === "nginx") {
+    const realIp = headers.get("x-real-ip");
+    if (isValidIpToken(realIp)) return realIp.trim();
+    const forwarded = headers.get("x-forwarded-for");
+    if (forwarded) {
+      const rightmost = forwarded.split(",").map((s) => s.trim()).filter(Boolean).pop();
+      if (isValidIpToken(rightmost)) return rightmost;
+    }
+  } else if (trustedProxy === "true" || trustedProxy === "reverse-proxy") {
+    const forwarded = headers.get("x-forwarded-for");
+    if (forwarded) {
+      const rightmost = forwarded.split(",").map((s) => s.trim()).filter(Boolean).pop();
+      if (isValidIpToken(rightmost)) return rightmost;
     }
   }
 
-  const forwarded = headers.get("x-forwarded-for");
-  if (forwarded) {
-    const hops = forwarded.split(",").map((s) => s.trim()).filter(Boolean);
-    const rightmost = hops[hops.length - 1];
-    if (isValidIpToken(rightmost)) {
-      return rightmost;
-    }
+  const reqAny = req as { ip?: unknown; socket?: { remoteAddress?: unknown } };
+  const directCandidate =
+    typeof reqAny.ip === "string"
+      ? reqAny.ip
+      : typeof reqAny.socket?.remoteAddress === "string"
+        ? reqAny.socket.remoteAddress
+        : null;
+  if (directCandidate) {
+    const cleaned = directCandidate.replace(/^::ffff:/, "").trim();
+    if (isValidIpToken(cleaned)) return cleaned;
   }
 
-  return "127.0.0.1";
+  return null;
 }
 
 /**

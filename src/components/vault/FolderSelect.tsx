@@ -141,6 +141,7 @@ export function FolderSelect({
   }, [creating]);
 
   // Ensure current value is included in list
+  const createOpRef = useRef(0);
   const mergedFolders = useMemo(() => {
     const set = new Set(folders);
     if (value) {
@@ -166,8 +167,12 @@ export function FolderSelect({
   const handleCreateConfirm = async () => {
     const trimmed = newFolderName.trim();
     if (!trimmed) { setCreating(false); return; }
+    const opId = ++createOpRef.current;
     try {
       await addCustomFolder(trimmed);
+      if (createOpRef.current !== opId) {
+        return;
+      }
       onChange(trimmed);
       setNewFolderName("");
       setCreating(false);
@@ -286,7 +291,7 @@ export function FolderSelect({
                   <button
                     key={opt.name}
                     type="button"
-                    onClick={() => { onChange(opt.name); setOpen(false); setSearch(""); }}
+                    onClick={() => { createOpRef.current += 1; onChange(opt.name); setOpen(false); setSearch(""); }}
                     className={`w-full flex items-center justify-between py-1.5 pr-3 text-left transition-colors cursor-pointer ${
                       isSelected
                         ? "bg-neutral-800 text-neutral-100 font-medium"
@@ -323,7 +328,7 @@ export function FolderSelect({
                   onChange={e => setNewFolderName(e.target.value)}
                   onKeyDown={e => {
                     if (e.key === "Enter") { e.preventDefault(); handleCreateConfirm(); }
-                    if (e.key === "Escape") setCreating(false);
+                    if (e.key === "Escape") { createOpRef.current += 1; setCreating(false); }
                   }}
                   placeholder="e.g. Work/Projects"
                   className="w-full bg-transparent text-[11px] text-neutral-200 placeholder-neutral-600 outline-none"
@@ -337,7 +342,7 @@ export function FolderSelect({
                 </button>
                 <button
                   type="button"
-                  onClick={() => setCreating(false)}
+                  onClick={() => { createOpRef.current += 1; setCreating(false); }}
                   className="p-1 rounded text-neutral-500 hover:text-neutral-300 cursor-pointer shrink-0"
                 >
                   <X className="w-3 h-3" />

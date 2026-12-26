@@ -25,6 +25,13 @@ class MainActivity : ReactActivity() {
     super.onCreate(null)
   }
 
+  override fun onWindowFocusChanged(hasFocus: Boolean) {
+    super.onWindowFocusChanged(hasFocus)
+    if (hasFocus) {
+      com.vaultr.mobile.autofill.ClipboardHelper.flushPendingClear(applicationContext)
+    }
+  }
+
   /**
    * Returns the name of the main component registered from JavaScript. This is used to schedule
    * rendering of the component.

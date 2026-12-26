@@ -53,57 +53,45 @@ export function getAvatarUri(image?: string | null, serverUrl?: string | null): 
   const cleanServer = normalizeServerOrigin(serverUrl);
 
   try {
-    if (!trimmed.startsWith("/")) {
-      const parsed = new URL(trimmed);
-      if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
-        return null;
-      }
+    const isRelative =
+      trimmed.startsWith("/") ||
+      trimmed.startsWith("./") ||
+      trimmed.startsWith("../");
+    const parsed = isRelative ? new URL(trimmed, cleanServer) : new URL(trimmed);
 
-      const host = parsed.hostname.toLowerCase();
-      if (
-        parsed.protocol === "https:" &&
-        (isHostnameOrSubdomain(host, "googleusercontent.com") ||
-          isHostnameOrSubdomain(host, "gravatar.com") ||
-          isHostnameOrSubdomain(host, "githubusercontent.com"))
-      ) {
-        return parsed.href;
-      }
+    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+      return null;
+    }
 
-      const apiIdx = parsed.pathname.indexOf("/api/avatars/");
-      if (apiIdx !== -1) {
-        return `${cleanServer}${parsed.pathname.slice(apiIdx)}`;
-      }
-
-      const directIdx = parsed.pathname.indexOf("/avatars/");
-      if (directIdx !== -1) {
-        const remainder = parsed.pathname.slice(directIdx + "/avatars/".length);
-        if (remainder) {
-          return `${cleanServer}/api/avatars/${remainder}`;
-        }
-      }
-
-      if (Platform.OS === "android" && (host === "localhost" || host === "127.0.0.1")) {
-        parsed.hostname = "10.0.2.2";
-      }
+    const host = parsed.hostname.toLowerCase();
+    if (
+      !isRelative &&
+      parsed.protocol === "https:" &&
+      (isHostnameOrSubdomain(host, "googleusercontent.com") ||
+        isHostnameOrSubdomain(host, "gravatar.com") ||
+        isHostnameOrSubdomain(host, "githubusercontent.com"))
+    ) {
       return parsed.href;
     }
+
+    const apiIdx = parsed.pathname.indexOf("/api/avatars/");
+    if (apiIdx !== -1) {
+      return `${cleanServer}${parsed.pathname.slice(apiIdx)}`;
+    }
+
+    const directIdx = parsed.pathname.indexOf("/avatars/");
+    if (directIdx !== -1) {
+      const remainder = parsed.pathname.slice(directIdx + "/avatars/".length);
+      if (remainder) {
+        return `${cleanServer}/api/avatars/${remainder}`;
+      }
+    }
+
+    if (Platform.OS === "android" && (host === "localhost" || host === "127.0.0.1")) {
+      parsed.hostname = "10.0.2.2";
+    }
+    return parsed.href;
   } catch {
     return null;
   }
-
-  const apiIdx = trimmed.indexOf("/api/avatars/");
-  if (apiIdx !== -1) {
-    return `${cleanServer}${trimmed.slice(apiIdx)}`;
-  }
-
-  const directIdx = trimmed.indexOf("/avatars/");
-  if (directIdx !== -1) {
-    const remainder = trimmed.slice(directIdx + "/avatars/".length);
-    if (remainder) {
-      return `${cleanServer}/api/avatars/${remainder}`;
-    }
-  }
-
-  const cleanPath = trimmed.startsWith("/") ? trimmed : `/${trimmed}`;
-  return `${cleanServer}${cleanPath}`;
 }

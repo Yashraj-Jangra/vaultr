@@ -110,18 +110,26 @@ export async function DELETE(req: NextRequest) {
     }
 
     // Cooldown elapsed — perform wipe
-    // 1. Purge all encrypted attachments from S3
-    const { deleteAllUserAttachments } = await import("@/lib/storage");
-    await deleteAllUserAttachments(user.id).catch(() => {});
+    // 1. Purge all encrypted attachments from S3 first; preserve schedule & vault rows if storage fails
+    const { purgeUserAttachmentsOrThrow } = await import("@/lib/purgeUserStorage");
+    try {
+      await purgeUserAttachmentsOrThrow(user.id);
+    } catch (storageErr) {
+      console.error("[DELETE /api/vault/items] Attachment purge failed:", storageErr);
+      return NextResponse.json(
+        { error: "Unable to purge encrypted attachments from storage right now. Your deletion schedule remains active; please retry shortly." },
+        { status: 503 }
+      );
+    }
 
-    // 2. Delete all vault items from DB
-    await db.delete(vaultItems).where(eq(vaultItems.userId, user.id));
-
-    // 3. Reset scheduledDeleteAt and storageUsedBytes
-    await db
-      .update(userProfiles)
-      .set({ scheduledDeleteAt: null, storageUsedBytes: 0 })
-      .where(eq(userProfiles.userId, user.id));
+    // 2. Atomically delete all vault items and clear scheduledDeleteAt & storageUsedBytes
+    await db.transaction(async (tx) => {
+      await tx.delete(vaultItems).where(eq(vaultItems.userId, user.id));
+      await tx
+        .update(userProfiles)
+        .set({ scheduledDeleteAt: null, storageUsedBytes: 0 })
+        .where(eq(userProfiles.userId, user.id));
+    });
 
     return NextResponse.json({ success: true });
   } catch (err) {

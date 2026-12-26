@@ -1,7 +1,7 @@
 import { AppState, AppStateStatus } from "react-native";
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import { useVaultStore } from "../store/vaultStore";
-import { recordAutofillHeartbeat } from "./autofill";
+import { isAutofillHandoffActive, recordAutofillHeartbeat } from "./autofill";
 
 const AUTO_LOCK_KEY = "vaultr_auto_lock_timeout";
 
@@ -26,6 +26,10 @@ export function initAutoLockService(): void {
       lastBackgroundTimestamp = Date.now();
       const timeoutMinutes = await readAutoLockTimeoutMinutes();
       if (timeoutMinutes === 0 && useVaultStore.getState().isUnlocked) {
+        // Skip immediate JS lock during the brief handoff back to the Android autofill picker
+        if (await isAutofillHandoffActive()) {
+          return;
+        }
         lastBackgroundTimestamp = null;
         useVaultStore.getState().lock();
       }
