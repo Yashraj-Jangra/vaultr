@@ -33,23 +33,8 @@ interface Release {
 
 const RELEASES: Release[] = [
   {
-    version: "v0.2.15",
-    isLatest: true,
-    codename: "Zero-Knowledge Hardening, KDF v2 & Passkey Security",
-    date: "December 27, 2026",
-    tagline: "PBKDF2 600k KDF v2 Migration, Non-Extractable Session Keys, Atomic Vault Rotation, Self-Serve 2FA & Cross-Platform Security Hardening",
-    changes: [
-      { type: "security", text: "KDF v2 & Portable Encrypted Backups: Upgraded default PBKDF2-SHA-256 work factor to 600,000 iterations with per-user salts (vaultr-enc2) while preserving legacy v1 backup decryption." },
-      { type: "security", text: "Non-Extractable Session Keys: Replaced plaintext master password caching in Web sessionStorage and Extension storage with WebCrypto IndexedDB CryptoKeys bound to ephemeral per-tab tokens and server KDF validation." },
-      { type: "security", text: "Atomic Credential Rotation: Rebuilt master password rotation across Web, Extension, and Mobile with staged >250-item batch manifests, signed single-use attachment stage claims, and pre-commit abort checks." },
-      { type: "security", text: "Extension WebAuthn & Autofill Isolation: Verified trusted tab origins and moved passkey confirmation out of page-accessible Shadow DOM into extension UI; adopted full public suffix boundaries and invalidated open popout state on lock." },
-      { type: "mobile", text: "Android Native Autofill & Auth Hardening: Migrated native credential storage to EncryptedSharedPreferences, enforced FLAG_SECURE and exported activity guards, implemented onSaveRequest, prevented expired session revival on resume, and added native 2FA support." },
-      { type: "feature", text: "Self-Serve TOTP 2FA & Consolidated Generator: Added TOTP QR setup and backup codes on Web, centralized password/passphrase generation with the 7,776-word EFF wordlist in @vaultr/core, and tightened password/alert hardening." },
-      { type: "extension", text: "Marketplace & Theme Icon Contrast Fix: Replaced white-on-transparent extension icons with dark squircle badge PNGs across manifest, popup, and Edge Store assets for light and dark UI visibility." },
-    ],
-  },
-  {
     version: "v0.2.14",
+    isLatest: true,
     codename: "GitHub Releases Update Engine & Direct APK Handoff",
     date: "December 13, 2026",
     tagline: "Automated GitHub Releases Checking, Sleek Update Prompt Modal, Software Updates Settings Page & Cross-Client Parity",
