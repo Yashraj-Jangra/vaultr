@@ -1,12 +1,14 @@
 "use client";
 
 import React, { useState, useEffect, useCallback } from "react";
+import Link from "next/link";
 import { useAuth } from "@/hooks/useAuth";
 import { useVault } from "@/context/VaultContext";
-import { deriveKey, reEncryptBlobs } from "@/hooks/useCrypto";
+import { deriveKey } from "@/hooks/useCrypto";
 import { authClient } from "@/lib/auth/auth-client";
 import { Button } from "@/components/ui/Button";
 import { Input } from "@/components/ui/Input";
+import { QrCodeSvg } from "@/components/ui/QrCodeSvg";
 import {
   Timer,
   Clipboard,
@@ -30,8 +32,14 @@ import {
   Hash,
 } from "lucide-react";
 import { useSession } from "@/lib/auth/auth-client";
-import { getVaultAuthSignal, saveVaultSession } from "@/hooks/useVaultSession";
-import { VAULTR_SESSION_DURATION_DAYS } from "@vaultr/core";
+import { getVaultAuthSignal } from "@/hooks/useVaultSession";
+import {
+  VAULTR_SESSION_DURATION_DAYS,
+  VAULTR_KDF_ITERATIONS_V2,
+  VaultrApiClient,
+  generateKdfSalt,
+  rotateVaultCredentials,
+} from "@vaultr/core";
 
 // ── Shared sub-components ────────────────────────────────────────────────────
 
@@ -327,7 +335,7 @@ const CLIPBOARD_KEY = (uid: string) => `vaultr_clipboard_clear_s_${uid}`;
 
 export default function SecuritySettingsPage() {
   const { user } = useAuth();
-  const { items, cryptoKey, autoLockMinutes, setAutoLockMinutes, unlock } = useVault();
+  const { items, cryptoKey, ensureKdfParams, autoLockMinutes, setAutoLockMinutes, applyRotatedKey } = useVault();
 
   // Change master password state
   const [oldPw, setOldPw] = useState("");
@@ -369,7 +377,6 @@ export default function SecuritySettingsPage() {
           const data = await res.json();
           if (data.lastPasswordChangedAt) setLastChanged(data.lastPasswordChangedAt);
           if (data.newDeviceEmailAlert !== undefined) setNewDeviceEmailAlert(data.newDeviceEmailAlert);
-          if (data.requireVerificationOnNew !== undefined) setRequireVerifOnNew(data.requireVerificationOnNew);
         }
       } catch (err) {
         console.error("Could not fetch security profile:", err);
@@ -470,13 +477,15 @@ export default function SecuritySettingsPage() {
     setPwChanging(true);
 
     try {
-      const oldKey = await deriveKey(oldPw, user.uid);
+      const currentKdf = await ensureKdfParams();
+      const oldKey = await deriveKey(oldPw, currentKdf.salt, currentKdf.iterations);
 
       // Verify old key against any available vault item (active or trash)
-      if (items.length > 0) {
+      const sampleItem = items.find((i) => !!i.encryptedBlob);
+      if (sampleItem) {
         const { decrypt } = await import("@/hooks/useCrypto");
         try {
-          await decrypt(oldKey, items[0].encryptedBlob);
+          await decrypt(oldKey, sampleItem.encryptedBlob);
         } catch {
           setPwMsg({ text: "Old master password is incorrect.", ok: false });
           setPwChanging(false);
@@ -484,43 +493,46 @@ export default function SecuritySettingsPage() {
         }
       }
 
-      const newKey = await deriveKey(newPw, user.uid);
-      // Re-encrypt ALL items in vault, including items in trash
-      const toReEncrypt = items.map((i) => ({ id: i.id, encryptedBlob: i.encryptedBlob }));
+      const nextSalt = generateKdfSalt();
+      const nextIterations = VAULTR_KDF_ITERATIONS_V2;
+      const newKey = await deriveKey(newPw, nextSalt, nextIterations);
 
-      setPwTotal(toReEncrypt.length);
+      setPwTotal(items.length);
       setPwDone(0);
       setPwProgress(0);
 
-      const reEncrypted = await reEncryptBlobs(toReEncrypt, oldKey, newKey, (done, total) => {
-        setPwDone(done);
-        setPwProgress(Math.round((done / total) * 100));
+      const api = new VaultrApiClient({
+        baseUrl: typeof window !== "undefined" ? window.location.origin : "",
+      });
+
+      const { reEncryptedItems, attachmentsCount } = await rotateVaultCredentials({
+        oldKey,
+        newKey,
+        items,
+        api,
+        kdfIterations: nextIterations,
+        kdfSalt: nextSalt,
+        signal,
+        onItemProgress: (done, total) => {
+          setPwDone(done);
+          if (total > 0) setPwProgress(Math.round((done / total) * 100));
+        },
       });
 
       if (signal.aborted) return;
-      if (reEncrypted.length > 0) {
-        const reencRes = await fetch("/api/vault/items/reencrypt", {
-          method: "POST", headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ items: reEncrypted }),
-        });
-        if (!reencRes.ok) throw new Error((await reencRes.json()).error || "Batch re-encryption failed.");
-      }
-
-      if (signal.aborted) return;
-      saveVaultSession(user.uid, newPw);
-      await unlock(newPw);
+      await applyRotatedKey(newKey, { iterations: nextIterations, salt: nextSalt }, reEncryptedItems);
 
       const now = new Date().toISOString();
-      await fetch("/api/vault/profile", {
-        method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ lastPasswordChangedAt: now }),
-      });
       setLastChanged(now);
 
       const activeCount = items.filter(i => !i.deletedAt).length;
       const trashCount = items.filter(i => !!i.deletedAt).length;
 
-      let msgText = `Master password changed. ${reEncrypted.length} item(s) re-encrypted`;
+      let msgText = `Master password changed. ${reEncryptedItems.length} item(s)`;
+      if (attachmentsCount > 0) {
+        msgText += ` and ${attachmentsCount} attachment(s)`;
+      }
+      msgText += " re-encrypted";
       if (trashCount > 0) {
         msgText += ` (${activeCount} active, ${trashCount} in trash).`;
       } else {
@@ -542,8 +554,130 @@ export default function SecuritySettingsPage() {
   const isVaultLocked = !cryptoKey;
 
   const [newDeviceEmailAlert, setNewDeviceEmailAlert] = useState(true);
-  const [requireVerifOnNew, setRequireVerifOnNew] = useState(false);
   const [notifSaving, setNotifSaving] = useState(false);
+
+  // Two-Factor Auth state
+  const [tfaPassword, setTfaPassword] = useState("");
+  const [tfaTotpUri, setTfaTotpUri] = useState<string | null>(null);
+  const [tfaBackupCodes, setTfaBackupCodes] = useState<string[]>([]);
+  const [tfaVerifyCode, setTfaVerifyCode] = useState("");
+  const [tfaBusy, setTfaBusy] = useState(false);
+  const [tfaMsg, setTfaMsg] = useState({ text: "", ok: true });
+  const [tfaDisableOpen, setTfaDisableOpen] = useState(false);
+
+  const hasCredentialAccount = accounts.some((a) => a.providerId === "credential");
+
+  const tfaManualSecret = React.useMemo(() => {
+    if (!tfaTotpUri) return "";
+    try {
+      return new URL(tfaTotpUri).searchParams.get("secret") || "";
+    } catch {
+      return "";
+    }
+  }, [tfaTotpUri]);
+
+  const handleEnableTwoFactor = async () => {
+    if (!tfaPassword) {
+      setTfaMsg({ text: "Enter your account login password first.", ok: false });
+      return;
+    }
+    setTfaBusy(true);
+    setTfaMsg({ text: "", ok: true });
+    try {
+      const res = await authClient.twoFactor.enable({ password: tfaPassword });
+      if (res.error) {
+        setTfaMsg({ text: res.error.message || "Could not start 2FA setup.", ok: false });
+        return;
+      }
+      const enableData = res.data;
+      if (
+        enableData &&
+        typeof enableData === "object" &&
+        "totpURI" in enableData &&
+        typeof enableData.totpURI === "string"
+      ) {
+        const codes =
+          "backupCodes" in enableData && Array.isArray(enableData.backupCodes)
+            ? enableData.backupCodes
+            : [];
+        setTfaTotpUri(enableData.totpURI);
+        setTfaBackupCodes(codes);
+        setTfaPassword("");
+        setTfaVerifyCode("");
+      }
+    } catch (err) {
+      setTfaMsg({ text: (err as Error).message || "Failed to initialize 2FA.", ok: false });
+    } finally {
+      setTfaBusy(false);
+    }
+  };
+
+  const handleConfirmTwoFactor = async () => {
+    if (!tfaVerifyCode.trim()) return;
+    setTfaBusy(true);
+    setTfaMsg({ text: "", ok: true });
+    try {
+      const res = await authClient.twoFactor.verifyTotp({ code: tfaVerifyCode.trim() });
+      if (res.error) {
+        setTfaMsg({ text: res.error.message || "Invalid 6-digit verification code.", ok: false });
+        return;
+      }
+      setTfaTotpUri(null);
+      setTfaVerifyCode("");
+      setTfaMsg({ text: "Two-factor authentication is now enabled. Save your backup codes safely.", ok: true });
+    } catch (err) {
+      setTfaMsg({ text: (err as Error).message || "Verification failed.", ok: false });
+    } finally {
+      setTfaBusy(false);
+    }
+  };
+
+  const handleRegenerateBackupCodes = async () => {
+    if (!tfaPassword) {
+      setTfaMsg({ text: "Enter your account login password to regenerate backup codes.", ok: false });
+      return;
+    }
+    setTfaBusy(true);
+    setTfaMsg({ text: "", ok: true });
+    try {
+      const res = await authClient.twoFactor.generateBackupCodes({ password: tfaPassword });
+      if (res.error) {
+        setTfaMsg({ text: res.error.message || "Could not regenerate backup codes.", ok: false });
+        return;
+      }
+      setTfaBackupCodes(res.data?.backupCodes ?? []);
+      setTfaPassword("");
+      setTfaMsg({ text: "New recovery backup codes generated. Previous codes are invalidated.", ok: true });
+    } catch (err) {
+      setTfaMsg({ text: (err as Error).message || "Failed to regenerate backup codes.", ok: false });
+    } finally {
+      setTfaBusy(false);
+    }
+  };
+
+  const handleDisableTwoFactor = async () => {
+    if (!tfaPassword) {
+      setTfaMsg({ text: "Enter your account login password to disable 2FA.", ok: false });
+      return;
+    }
+    setTfaBusy(true);
+    setTfaMsg({ text: "", ok: true });
+    try {
+      const res = await authClient.twoFactor.disable({ password: tfaPassword });
+      if (res.error) {
+        setTfaMsg({ text: res.error.message || "Could not disable 2FA.", ok: false });
+        return;
+      }
+      setTfaPassword("");
+      setTfaDisableOpen(false);
+      setTfaBackupCodes([]);
+      setTfaMsg({ text: "Two-factor authentication has been disabled.", ok: true });
+    } catch (err) {
+      setTfaMsg({ text: (err as Error).message || "Failed to disable 2FA.", ok: false });
+    } finally {
+      setTfaBusy(false);
+    }
+  };
 
   const saveNotifPrefs = async (field: string, value: boolean) => {
     if (!user?.uid) return;
@@ -651,19 +785,143 @@ export default function SecuritySettingsPage() {
       </Section>
 
       {/* ── Two-Factor Auth ──────────────────────────────────────────────── */}
-      <Section title="Two-Factor Auth" description="Protect your account login with an additional factor.">
+      <Section title="Two-Factor Auth" description="Protect your account login with an authenticator app (TOTP) and single-use backup codes.">
         <FieldBox>
           <div className="space-y-4">
-            <div className="flex flex-wrap gap-3">
-              {accounts.map((p) => (
-                <span key={p.id} className="text-[12px] font-medium px-3 py-1.5 rounded-lg border border-neutral-700 bg-neutral-800 text-neutral-200">
-                  {p.providerId === "google" ? "Google Account" : "Email & Password"}
-                </span>
-              ))}
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex flex-wrap gap-2">
+                {accounts.map((p) => (
+                  <span key={p.id} className="text-[12px] font-medium px-3 py-1.5 rounded-lg border border-neutral-700 bg-neutral-800 text-neutral-200">
+                    {p.providerId === "google" ? "Google Account" : "Email & Password"}
+                  </span>
+                ))}
+              </div>
+              <span
+                className={`text-[11px] font-semibold px-2.5 py-1 rounded-full border ${
+                  user?.twoFactorEnabled
+                    ? "bg-emerald-950/60 text-emerald-400 border-emerald-800/60"
+                    : "bg-neutral-900 text-neutral-400 border-neutral-800"
+                }`}
+              >
+                {user?.twoFactorEnabled ? "TOTP 2FA Enabled" : "TOTP 2FA Off"}
+              </span>
             </div>
-            <p className="text-[13px] text-neutral-500 pt-2 border-t border-neutral-800">
-              To enable TOTP 2FA, contact your administrator.
-            </p>
+
+            {!hasCredentialAccount && !user?.twoFactorEnabled ? (
+              <p className="text-[13px] text-neutral-400 pt-2 border-t border-neutral-800">
+                Link an account login password in{" "}
+                <Link href="/settings/account" className="text-neutral-200 underline underline-offset-2 hover:text-white">
+                  Account Settings
+                </Link>{" "}
+                before enabling authenticator 2FA.
+              </p>
+            ) : tfaTotpUri ? (
+              <div className="space-y-4 pt-3 border-t border-neutral-800">
+                <p className="text-[13px] text-neutral-300">
+                  Scan this QR code with VaultR Authenticator or any TOTP app, then enter the 6-digit code below to activate.
+                </p>
+                <div className="flex flex-col sm:flex-row gap-5 items-start">
+                  <div className="shrink-0 p-2 rounded-xl bg-white">
+                    <QrCodeSvg value={tfaTotpUri} size={160} />
+                  </div>
+                  <div className="space-y-3 flex-1 min-w-0">
+                    {tfaManualSecret && (
+                      <div className="space-y-1">
+                        <span className="text-[11px] font-semibold uppercase tracking-wider text-neutral-500">Manual Setup Key</span>
+                        <div className="font-mono text-[12px] text-neutral-200 bg-neutral-950 border border-neutral-800 rounded-lg px-3 py-2 break-all select-all">
+                          {tfaManualSecret}
+                        </div>
+                      </div>
+                    )}
+                    <div className="space-y-2 max-w-xs">
+                      <Input
+                        value={tfaVerifyCode}
+                        onChange={(e) => setTfaVerifyCode(e.target.value)}
+                        placeholder="Enter 6-digit code"
+                        maxLength={6}
+                        className="font-mono tracking-widest bg-neutral-950 border-neutral-800"
+                      />
+                      <div className="flex gap-2">
+                        <Button onClick={handleConfirmTwoFactor} disabled={tfaBusy || tfaVerifyCode.trim().length < 6} variant="primary">
+                          {tfaBusy ? "Verifying…" : "Verify & Activate"}
+                        </Button>
+                        <Button onClick={() => { setTfaTotpUri(null); setTfaVerifyCode(""); }} variant="ghost">
+                          Cancel
+                        </Button>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            ) : user?.twoFactorEnabled ? (
+              <div className="space-y-4 pt-3 border-t border-neutral-800">
+                <div className="space-y-3">
+                  <PasswordInput
+                    id="tfa-manage-pw"
+                    value={tfaPassword}
+                    onChange={setTfaPassword}
+                    placeholder="Account login password (required to manage 2FA)"
+                  />
+                  <div className="flex flex-wrap gap-3">
+                    <Button onClick={handleRegenerateBackupCodes} disabled={tfaBusy || !tfaPassword} variant="ghost">
+                      Regenerate Backup Codes
+                    </Button>
+                    {!tfaDisableOpen ? (
+                      <Button onClick={() => setTfaDisableOpen(true)} variant="danger">
+                        Disable TOTP 2FA
+                      </Button>
+                    ) : (
+                      <>
+                        <Button onClick={handleDisableTwoFactor} disabled={tfaBusy || !tfaPassword} variant="danger">
+                          {tfaBusy ? "Disabling…" : "Confirm Disable 2FA"}
+                        </Button>
+                        <Button onClick={() => setTfaDisableOpen(false)} variant="ghost">
+                          Cancel
+                        </Button>
+                      </>
+                    )}
+                  </div>
+                </div>
+              </div>
+            ) : (
+              <div className="space-y-3 pt-3 border-t border-neutral-800">
+                <PasswordInput
+                  id="tfa-enable-pw"
+                  value={tfaPassword}
+                  onChange={setTfaPassword}
+                  placeholder="Account login password to begin setup"
+                />
+                <Button onClick={handleEnableTwoFactor} disabled={tfaBusy || !tfaPassword} variant="primary">
+                  {tfaBusy ? "Setting up…" : "Set up Authenticator App (2FA)"}
+                </Button>
+              </div>
+            )}
+
+            {tfaBackupCodes.length > 0 && (
+              <div className="p-4 rounded-xl border border-amber-800/40 bg-amber-950/15 space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[12px] font-semibold text-amber-300">
+                    Recovery Backup Codes (save these safely)
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => navigator.clipboard?.writeText(tfaBackupCodes.join("\n"))}
+                    className="text-[11px] font-medium text-neutral-300 hover:text-white underline underline-offset-2"
+                  >
+                    Copy all
+                  </button>
+                </div>
+                <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 font-mono text-[12px] text-neutral-200">
+                  {tfaBackupCodes.map((code) => (
+                    <span key={code} className="bg-neutral-950 border border-neutral-800 rounded px-2.5 py-1 text-center select-all">
+                      {code}
+                    </span>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            <StatusMsg {...tfaMsg} />
           </div>
         </FieldBox>
       </Section>
@@ -776,7 +1034,6 @@ export default function SecuritySettingsPage() {
             <div className="space-y-4">
               {[
                 { label: "Email alerts for new sign-ins", key: "newDeviceEmailAlert" as const, val: newDeviceEmailAlert, set: setNewDeviceEmailAlert },
-                { label: "Require email verification for new devices", key: "requireVerificationOnNew" as const, val: requireVerifOnNew, set: setRequireVerifOnNew },
               ].map(({ label, key, val, set }) => (
                 <label key={key} className="flex items-center gap-4 cursor-pointer group relative">
                   <div className="relative w-[36px] h-[20px]">

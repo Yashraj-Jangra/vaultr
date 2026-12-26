@@ -77,9 +77,9 @@ function ResetPasswordContent() {
           <div className="w-12 h-12 rounded-xl bg-neutral-900 border border-neutral-800 flex items-center justify-center mb-4 shadow-lg">
             <Lock className="w-6 h-6 text-neutral-100" />
           </div>
-          <h1 className="text-2xl font-bold text-white tracking-tight">Reset Master Password</h1>
+          <h1 className="text-2xl font-bold text-white tracking-tight">Reset Account Password</h1>
           <p className="text-sm text-neutral-400 mt-1">
-            Choose a new strong master password for your Vaultr account
+            Choose a new account login password for your Vaultr sign-in session
           </p>
         </div>
 
@@ -89,9 +89,9 @@ function ResetPasswordContent() {
               <CheckCircle2 className="w-7 h-7" />
             </div>
             <div className="space-y-2">
-              <h2 className="text-lg font-semibold text-white">Password Reset Complete</h2>
+              <h2 className="text-lg font-semibold text-white">Account Password Reset Complete</h2>
               <p className="text-xs text-neutral-400 max-w-xs leading-relaxed">
-                Your master password has been successfully updated. You can now sign in with your new credentials.
+                Your account login password has been updated. You will still need your existing Vault Master Password to decrypt stored vault items.
               </p>
             </div>
             <Link
@@ -119,8 +119,15 @@ function ResetPasswordContent() {
               </div>
             )}
 
+            <div className="p-3.5 rounded-xl bg-amber-500/10 border border-amber-500/20 text-amber-300 text-xs flex items-start gap-2.5 leading-relaxed">
+              <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+              <span>
+                This resets only your <strong>Account Login Password</strong>. Because Vaultr is zero-knowledge, existing encrypted items still require your Vault Master Encryption Password.
+              </span>
+            </div>
+
             <div className="space-y-1.5">
-              <label className="text-xs font-semibold text-neutral-300">New Master Password</label>
+              <label className="text-xs font-semibold text-neutral-300">New Account Password</label>
               <div className="relative">
                 <input
                   type={showPassword ? "text" : "password"}

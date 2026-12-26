@@ -26,10 +26,15 @@ export interface GoogleAuthUser {
   name: string;
   image?: string | null;
   avatarUrl?: string | null;
+  kdfIterations?: number;
+  kdfSalt?: string | null;
 }
 
 export interface GoogleAuthResult {
   success: boolean;
+  twoFactorRequired?: boolean;
+  twoFactorMethods?: string[];
+  twoFactorToken?: string;
   token?: string;
   user?: GoogleAuthUser;
   error?: string;
@@ -200,10 +205,10 @@ export async function performNativeGoogleAuth(serverUrl: string): Promise<Google
   let authResult: WebBrowser.WebBrowserAuthSessionResult;
   try {
     authResult = await WebBrowser.openAuthSessionAsync(googleAuthUrl, expectedCallbackUri);
-  } catch (err: any) {
+  } catch (err: unknown) {
     return {
       success: false,
-      error: err?.message || "Failed to open Google authentication window.",
+      error: err instanceof Error ? err.message : "Failed to open Google authentication window.",
     };
   }
 
@@ -275,6 +280,15 @@ export async function performNativeGoogleAuth(serverUrl: string): Promise<Google
       };
     }
 
+    if (exchangeData?.twoFactorRequired && exchangeData?.twoFactorToken) {
+      return {
+        success: false,
+        twoFactorRequired: true,
+        twoFactorMethods: exchangeData.twoFactorMethods || ["totp"],
+        twoFactorToken: exchangeData.twoFactorToken,
+      };
+    }
+
     if (!exchangeData?.token || !exchangeData?.user) {
       return {
         success: false,
@@ -287,10 +301,10 @@ export async function performNativeGoogleAuth(serverUrl: string): Promise<Google
       token: exchangeData.token,
       user: exchangeData.user,
     };
-  } catch (err: any) {
+  } catch (err: unknown) {
     return {
       success: false,
-      error: err?.message || "Network error while verifying Google session with server.",
+      error: err instanceof Error ? err.message : "Network error while verifying Google session with server.",
     };
   }
 }

@@ -2,14 +2,15 @@ export const runtime = "nodejs";
 
 import { NextRequest, NextResponse } from "next/server";
 import { db } from "@/db";
-import { user as userTable, session as sessionTable, account as accountTable, userProfiles } from "@/db/schema";
+import { user as userTable, session as sessionTable, account as accountTable, userProfiles, configSystem, twoFactor as twoFactorTable } from "@/db/schema";
 import { eq, and } from "drizzle-orm";
 import { toPublicUrl } from "@/lib/storage";
 import { getClientIp } from "@/lib/getClientIp";
 import { trackSession } from "@/lib/sessionMeta";
 import { randomUUID, randomBytes } from "crypto";
 import { z } from "zod";
-import { VAULTR_SESSION_EXPIRES_IN_MS } from "@vaultr/core";
+import { VAULTR_SESSION_EXPIRES_IN_MS, VAULTR_KDF_ITERATIONS_V1 } from "@vaultr/core";
+import { createMobile2faToken, issueBetterAuthTwoFactorCookie } from "@/lib/mobile2faToken";
 
 const MobileGoogleBodySchema = z.union([
   z.object({
@@ -168,6 +169,8 @@ export async function POST(req: NextRequest) {
     let targetUserId = "";
     let finalDisplayName = name;
     let finalAvatarUrl = picture;
+    let finalKdfIterations = VAULTR_KDF_ITERATIONS_V1;
+    let finalKdfSalt: string | null = null;
 
     // 5. Look up existing user by email
     const [existingUser] = await db
@@ -184,22 +187,18 @@ export async function POST(req: NextRequest) {
         );
       }
 
-      // Check user profile for disabled status safely
-      let profile: { displayName: string | null; avatarUrl: string | null; disabled: boolean | null } | undefined;
-      try {
-        const [p] = await db
-          .select({
-            displayName: userProfiles.displayName,
-            avatarUrl: userProfiles.avatarUrl,
-            disabled: userProfiles.disabled,
-          })
-          .from(userProfiles)
-          .where(eq(userProfiles.userId, existingUser.id))
-          .limit(1);
-        profile = p;
-      } catch (profileErr) {
-        console.warn("[POST /api/auth/mobile-google] Could not fetch profile details, continuing:", profileErr);
-      }
+      // Fetch profile for disabled status & KDF metadata; do not mask DB errors with legacy KDF defaults
+      const [profile] = await db
+        .select({
+          displayName: userProfiles.displayName,
+          avatarUrl: userProfiles.avatarUrl,
+          disabled: userProfiles.disabled,
+          kdfIterations: userProfiles.kdfIterations,
+          kdfSalt: userProfiles.kdfSalt,
+        })
+        .from(userProfiles)
+        .where(eq(userProfiles.userId, existingUser.id))
+        .limit(1);
 
       if (profile?.disabled) {
         return NextResponse.json(
@@ -210,6 +209,8 @@ export async function POST(req: NextRequest) {
 
       targetUserId = existingUser.id;
       if (profile?.displayName) finalDisplayName = profile.displayName;
+      if (profile?.kdfIterations) finalKdfIterations = profile.kdfIterations;
+      finalKdfSalt = profile?.kdfSalt ?? null;
       if (profile?.avatarUrl) {
         finalAvatarUrl = toPublicUrl(profile.avatarUrl) || profile.avatarUrl;
       } else if (existingUser.image) {
@@ -244,8 +245,41 @@ export async function POST(req: NextRequest) {
           updatedAt: new Date(),
         }).catch(() => {});
       }
+
+      // Enforce TOTP two-factor authentication before issuing a session token
+      if (existingUser.twoFactorEnabled) {
+        const [tf] = await db
+          .select({ verified: twoFactorTable.verified })
+          .from(twoFactorTable)
+          .where(eq(twoFactorTable.userId, existingUser.id))
+          .limit(1);
+        if (tf && tf.verified !== false) {
+          const cookiePair = await issueBetterAuthTwoFactorCookie(existingUser.id);
+          const twoFactorToken = createMobile2faToken(cookiePair);
+          return NextResponse.json({
+            success: false,
+            twoFactorRequired: true,
+            twoFactorRedirect: true,
+            twoFactorMethods: ["totp"],
+            twoFactorToken,
+          });
+        }
+      }
     } else {
-      // 6. Auto-provision new user account
+      // 6. Enforce global pauseSignups toggle before auto-provisioning new users
+      const [sysConfig] = await db
+        .select({ pauseSignups: configSystem.pauseSignups })
+        .from(configSystem)
+        .where(eq(configSystem.id, 1))
+        .limit(1);
+      if (sysConfig?.pauseSignups) {
+        return NextResponse.json(
+          { error: "New account registrations are currently paused by an administrator." },
+          { status: 403 }
+        );
+      }
+
+      // Auto-provision new user account
       const newUserId = randomUUID();
       const now = new Date();
 
@@ -279,6 +313,7 @@ export async function POST(req: NextRequest) {
         displayName: name,
         avatarUrl: picture,
         lastPasswordChangedAt: null,
+        kdfIterations: VAULTR_KDF_ITERATIONS_V1,
         storageUsedBytes: 0,
         storageQuotaBytes: 104857600, // 100 MB default
       }).onConflictDoNothing();
@@ -316,6 +351,8 @@ export async function POST(req: NextRequest) {
         name: finalDisplayName,
         image: finalAvatarUrl,
         avatarUrl: finalAvatarUrl,
+        kdfIterations: finalKdfIterations,
+        kdfSalt: finalKdfSalt,
       },
     });
   } catch (err: any) {

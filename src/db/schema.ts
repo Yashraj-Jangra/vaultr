@@ -150,6 +150,9 @@ export const userProfiles = pgTable("user_profiles", {
   deletedByAdmin:           timestamp("deleted_by_admin", { withTimezone: true }),
   deletedByAdminId:         text("deleted_by_admin_id"),
   customFolders:            text("custom_folders").array().default(sql`'{}'::text[]`),
+  // ── Key Derivation (v2 KDF upgrade metadata) ───────────────────────────────
+  kdfIterations:            integer("kdf_iterations").default(100000),
+  kdfSalt:                  text("kdf_salt"),
   // ── Storage ──────────────────────────────────────────────────────────────
   storageUsedBytes:         integer("storage_used_bytes").default(0),
   storageQuotaBytes:        integer("storage_quota_bytes").default(104857600), // 100 MB

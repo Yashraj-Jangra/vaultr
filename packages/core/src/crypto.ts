@@ -27,11 +27,61 @@ function getRandomValues(len: number): Uint8Array {
   }
   throw new Error("CSPRNG unavailable: crypto.getRandomValues is required");
 }
-let customPbkdf2: ((password: string, salt: string) => Promise<Uint8Array>) | null = null;
+export const VAULTR_KDF_ITERATIONS_V1 = 100_000;
+export const VAULTR_KDF_ITERATIONS_V2 = 600_000;
+export const VAULTR_KDF_ALGORITHM = "PBKDF2-SHA256" as const;
+
+export interface KdfParams {
+  version: 1 | 2;
+  algorithm: typeof VAULTR_KDF_ALGORITHM;
+  iterations: number;
+  salt: string;
+}
+
+let customPbkdf2: ((password: string, salt: string, iterations?: number) => Promise<Uint8Array>) | null = null;
 
 export const setCustomPbkdf2 = (fn: typeof customPbkdf2) => {
   customPbkdf2 = fn;
 };
+
+/** Generate a cryptographically random KDF salt encoded as Base64. */
+export function generateKdfSalt(byteLength = 16): string {
+  const bytes = getRandomValues(byteLength);
+  let binary = "";
+  for (let i = 0; i < bytes.length; i++) {
+    binary += String.fromCharCode(bytes[i]);
+  }
+  return btoa(binary);
+}
+
+/** Generate a cryptographically random session identifier or UUID. */
+export function generateSecureId(byteLength = 16): string {
+  const cryptoApi = typeof globalThis !== "undefined" ? globalThis.crypto : undefined;
+  if (byteLength === 16 && typeof cryptoApi?.randomUUID === "function") {
+    return cryptoApi.randomUUID();
+  }
+  const bytes = getRandomValues(byteLength);
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+/** Resolve effective KDF parameters, falling back safely to v1 defaults for existing vaults. */
+export function resolveKdfParams(
+  userId: string,
+  profile?: { kdfIterations?: number | null; kdfSalt?: string | null } | null
+): KdfParams {
+  const rawIterations = Number(profile?.kdfIterations);
+  const iterations =
+    Number.isFinite(rawIterations) && rawIterations >= 10_000
+      ? Math.floor(rawIterations)
+      : VAULTR_KDF_ITERATIONS_V1;
+  const salt = profile?.kdfSalt && profile.kdfSalt.trim().length > 0 ? profile.kdfSalt.trim() : userId;
+  return {
+    version: iterations >= VAULTR_KDF_ITERATIONS_V2 && Boolean(profile?.kdfSalt) ? 2 : 1,
+    algorithm: VAULTR_KDF_ALGORITHM,
+    iterations,
+    salt,
+  };
+}
 
 /**
  * Non-blocking PBKDF2 HMAC-SHA256 key derivation with periodic microtask yielding.
@@ -78,10 +128,19 @@ export async function pbkdf2AsyncYielding(
   return DK;
 }
 
-// Derives an AES-GCM key from a password string using PBKDF2
-export const deriveKey = async (password: string, salt: string): Promise<CryptoKey | Uint8Array> => {
+// Derives an AES-GCM key from a password string using PBKDF2-SHA256
+export const deriveKey = async (
+  password: string,
+  salt: string,
+  iterations: number = VAULTR_KDF_ITERATIONS_V1
+): Promise<CryptoKey | Uint8Array> => {
+  const effectiveIterations =
+    Number.isFinite(iterations) && iterations >= 10_000
+      ? Math.floor(iterations)
+      : VAULTR_KDF_ITERATIONS_V1;
+
   if (customPbkdf2) {
-    return customPbkdf2(password, salt);
+    return customPbkdf2(password, salt, effectiveIterations);
   }
 
   const subtle = getNativeSubtle();
@@ -100,7 +159,7 @@ export const deriveKey = async (password: string, salt: string): Promise<CryptoK
       {
         name: "PBKDF2",
         salt: enc.encode(salt) as any,
-        iterations: 100000,
+        iterations: effectiveIterations,
         hash: "SHA-256",
       },
       keyMaterial,
@@ -111,8 +170,141 @@ export const deriveKey = async (password: string, salt: string): Promise<CryptoK
   }
 
   // Pure JS Non-Blocking Fallback (React Native Hermes / Expo Go)
-  return pbkdf2AsyncYielding(password, salt, { c: 100000, dkLen: 32, yieldInterval: 2000 });
+  return pbkdf2AsyncYielding(password, salt, { c: effectiveIterations, dkLen: 32, yieldInterval: 2000 });
 };
+
+/** Derives raw 256-bit key material from a binary salt (used by portable backup envelopes). */
+async function deriveBackupAesKey(
+  passphrase: string,
+  saltBytes: Uint8Array,
+  iterations: number
+): Promise<CryptoKey | Uint8Array> {
+  const subtle = getNativeSubtle();
+  const enc = new TextEncoder();
+
+  if (subtle) {
+    const keyMaterial = await subtle.importKey(
+      "raw",
+      enc.encode(passphrase),
+      { name: "PBKDF2" },
+      false,
+      ["deriveBits", "deriveKey"]
+    );
+
+    return subtle.deriveKey(
+      {
+        name: "PBKDF2",
+        salt: saltBytes as any,
+        iterations,
+        hash: "SHA-256",
+      },
+      keyMaterial,
+      { name: "AES-GCM", length: 256 },
+      false,
+      ["encrypt", "decrypt"]
+    );
+  }
+
+  return pbkdf2Async(sha256, enc.encode(passphrase), saltBytes, {
+    c: iterations,
+    dkLen: 32,
+  });
+}
+
+const BACKUP_MAGIC_V1 = "vaultr-enc";
+const BACKUP_MAGIC_V2 = "vaultr-enc2";
+const BACKUP_MIN_ITERATIONS = 10_000;
+const BACKUP_MAX_ITERATIONS = 5_000_000;
+
+/**
+ * Encrypts a JSON backup payload inside a versioned portable `.enc` envelope (`vaultr-enc2`)
+ * storing a random 16-byte KDF salt and explicit PBKDF2-SHA256 iteration count (default 600,000).
+ */
+export async function encryptBackupEnvelope(
+  passphrase: string,
+  plaintextJson: string,
+  iterations: number = VAULTR_KDF_ITERATIONS_V2
+): Promise<Uint8Array> {
+  const enc = new TextEncoder();
+  const effectiveIterations = Math.max(BACKUP_MIN_ITERATIONS, Math.min(BACKUP_MAX_ITERATIONS, Math.floor(iterations)));
+  const magic = enc.encode(BACKUP_MAGIC_V2); // 11 bytes
+  const salt = getRandomValues(16);
+  const key = await deriveBackupAesKey(passphrase, salt, effectiveIterations);
+  const plainBytes = enc.encode(plaintextJson);
+  const ivAndCipher = await encryptBinary(key, plainBytes);
+
+  // Header: 11-byte magic | 1-byte version (2) | 4-byte uint32BE iterations | 16-byte salt | IV + cipher
+  const envelope = new Uint8Array(magic.length + 1 + 4 + salt.length + ivAndCipher.length);
+  let offset = 0;
+  envelope.set(magic, offset);
+  offset += magic.length;
+  envelope[offset] = 2;
+  offset += 1;
+  const view = new DataView(envelope.buffer, envelope.byteOffset, envelope.byteLength);
+  view.setUint32(offset, effectiveIterations, false);
+  offset += 4;
+  envelope.set(salt, offset);
+  offset += salt.length;
+  envelope.set(ivAndCipher, offset);
+  return envelope;
+}
+
+/**
+ * Decrypts a VaultR encrypted backup envelope, supporting both portable `vaultr-enc2` headers
+ * (explicit iteration count + random salt) and legacy `vaultr-enc` (v1 100k PBKDF2) files.
+ */
+export async function decryptBackupEnvelope(
+  passphrase: string,
+  envelope: Uint8Array
+): Promise<string> {
+  const dec = new TextDecoder();
+  const magicV2 = dec.decode(envelope.subarray(0, BACKUP_MAGIC_V2.length));
+  const magicV1 = dec.decode(envelope.subarray(0, BACKUP_MAGIC_V1.length));
+
+  if (magicV2 === BACKUP_MAGIC_V2) {
+    const headerLen = BACKUP_MAGIC_V2.length + 1 + 4 + 16;
+    const version = envelope[BACKUP_MAGIC_V2.length];
+    if (envelope.length >= headerLen + 13 && version === 2) {
+      const view = new DataView(envelope.buffer, envelope.byteOffset, envelope.byteLength);
+      const iterations = view.getUint32(BACKUP_MAGIC_V2.length + 1, false);
+      if (iterations >= BACKUP_MIN_ITERATIONS && iterations <= BACKUP_MAX_ITERATIONS) {
+        const saltStart = BACKUP_MAGIC_V2.length + 1 + 4;
+        const salt = envelope.subarray(saltStart, saltStart + 16);
+        const ivAndCipher = envelope.subarray(saltStart + 16);
+        try {
+          const key = await deriveBackupAesKey(passphrase, salt, iterations);
+          const plainBytes = await decryptBinary(key, ivAndCipher);
+          return dec.decode(plainBytes);
+        } catch (v2Err) {
+          // Only fall through to v1 if the payload could also be a legacy envelope whose random salt started with "2\x02..."
+          if (magicV1 !== BACKUP_MAGIC_V1) {
+            throw v2Err;
+          }
+        }
+      }
+    } else if (magicV1 !== BACKUP_MAGIC_V1) {
+      throw new Error(
+        envelope.length < headerLen + 13
+          ? "Invalid encrypted backup header"
+          : `Unsupported backup envelope version: ${version}`
+      );
+    }
+  }
+
+  if (magicV1 === BACKUP_MAGIC_V1) {
+    const headerLen = BACKUP_MAGIC_V1.length + 16;
+    if (envelope.length < headerLen + 13) {
+      throw new Error("Invalid encrypted backup file");
+    }
+    const salt = envelope.subarray(BACKUP_MAGIC_V1.length, headerLen);
+    const ivAndCipher = envelope.subarray(headerLen);
+    const key = await deriveBackupAesKey(passphrase, salt, VAULTR_KDF_ITERATIONS_V1);
+    const plainBytes = await decryptBinary(key, ivAndCipher);
+    return dec.decode(plainBytes);
+  }
+
+  throw new Error("Unrecognized backup file format");
+}
 
 // Encrypts plaintext string using AES-256-GCM with a random 12-byte IV
 export const encrypt = async (key: CryptoKey | Uint8Array, plaintext: string): Promise<string> => {

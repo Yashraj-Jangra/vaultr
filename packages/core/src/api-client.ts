@@ -5,6 +5,7 @@
 
 import { VaultItem, NewVaultItemPayload, BatchAction } from "./types";
 import { stripTrailingChar } from "./string-utils";
+import { generateSecureId } from "./crypto";
 
 export interface ApiClientOptions {
   baseUrl: string;
@@ -173,24 +174,16 @@ export class VaultrApiClient {
     });
   }
 
-  /** Re-encrypt vault items with new key (POST /api/vault/items/reencrypt) */
-  async reencryptItems(items: Array<{ id: string; encryptedBlob: string }>): Promise<{ success: boolean; count: number }> {
-    return this.request<{ success: boolean; count: number }>("/api/vault/items/reencrypt", {
-      method: "POST",
-      body: JSON.stringify({ items }),
-    });
-  }
-
-  /** List attachments for a vault entry (GET /api/vault/attachments?vaultItemId=...) */
-  async getAttachments(vaultItemId: string): Promise<Array<{ id: string; encryptedName: string; mimeType: string; sizeBytes: number; createdAt: string }>> {
-    const res = await this.request<{ attachments: Array<{ id: string; encryptedName: string; mimeType: string; sizeBytes: number; createdAt: string }> }>(
-      `/api/vault/attachments?vaultItemId=${encodeURIComponent(vaultItemId)}`
-    );
+  /** List all attachments across the entire vault for the authenticated user */
+  async getAllAttachments(): Promise<Array<{ id: string; vaultItemId: string; encryptedName: string; mimeType: string; sizeBytes: number; createdAt: string }>> {
+    const res = await this.request<{
+      attachments: Array<{ id: string; vaultItemId: string; encryptedName: string; mimeType: string; sizeBytes: number; createdAt: string }>;
+    }>("/api/vault/attachments?all=1");
     return res.attachments || [];
   }
 
-  /** Upload an encrypted attachment (POST /api/vault/attachments) */
-  async uploadAttachment(formData: FormData): Promise<{ attachment: any }> {
+  /** Build shared auth/CSRF headers for non-JSON requests such as binary attachment transfers */
+  private async buildAuthHeaders(): Promise<Headers> {
     const headers = new Headers();
     if (this.baseUrl) {
       headers.set("Origin", this.baseUrl);
@@ -208,6 +201,122 @@ export class VaultrApiClient {
         headers.set("Cookie", cookieStr);
       }
     }
+    return headers;
+  }
+
+  /** Re-encrypt an existing attachment in place (supports raw binary payload or FormData) */
+  async reencryptAttachment(
+    attachmentId: string,
+    payload: FormData | { bytes: Uint8Array; encryptedName: string; mimeType?: string },
+    stage = false,
+    rotationId?: string
+  ): Promise<{ attachment?: any; stageToken?: string; s3Key?: string }> {
+    const headers = await this.buildAuthHeaders();
+    let body: BodyInit;
+    if (typeof FormData !== "undefined" && payload instanceof FormData) {
+      body = payload;
+    } else {
+      const bin = payload as { bytes: Uint8Array; encryptedName: string; mimeType?: string };
+      headers.set("Content-Type", "application/octet-stream");
+      headers.set("x-encrypted-name", encodeURIComponent(bin.encryptedName));
+      headers.set("x-mime-type", bin.mimeType || "application/octet-stream");
+      body = bin.bytes as unknown as BodyInit;
+    }
+    const params = new URLSearchParams();
+    if (stage) params.set("stage", "1");
+    if (rotationId) params.set("rotationId", rotationId);
+    const qs = params.toString() ? `?${params.toString()}` : "";
+    const response = await this.fetchImpl(
+      `${this.baseUrl}/api/vault/attachments/${encodeURIComponent(attachmentId)}/reencrypt${qs}`,
+      {
+        method: "POST",
+        headers,
+        body,
+        credentials: "include",
+      }
+    );
+    if (!response.ok) {
+      const errBody = await response.json().catch(() => ({}));
+      throw new Error(errBody.error || `Attachment re-encryption failed with status ${response.status}`);
+    }
+    return response.json();
+  }
+
+  /** Re-encrypt vault items with new key in safe batches (POST /api/vault/items/reencrypt) */
+  async reencryptItems(items: Array<{ id: string; encryptedBlob: string }>): Promise<{ success: boolean; count: number }> {
+    return this.reencryptVault({ items });
+  }
+
+  /** Finalize staged vault items + staged attachments + optional KDF rotation in one atomic server commit */
+  async reencryptVault(payload: {
+    rotationId?: string;
+    items: Array<{ id: string; encryptedBlob: string }>;
+    stagedAttachmentTokens?: string[];
+    kdfIterations?: number;
+    kdfSalt?: string | null;
+  }): Promise<{ success: boolean; count: number; attachmentsUpdated?: number }> {
+    const CHUNK_SIZE = 250;
+    const { items, stagedAttachmentTokens, kdfIterations, kdfSalt, rotationId } = payload;
+
+    // Single-request fast path when item count fits cleanly in one batch
+    if (items.length <= CHUNK_SIZE) {
+      return this.request<{ success: boolean; count: number; attachmentsUpdated?: number }>("/api/vault/items/reencrypt", {
+        method: "POST",
+        body: JSON.stringify({
+          action: "commit",
+          ...(rotationId ? { rotationId } : {}),
+          items,
+          stagedAttachmentTokens,
+          kdfIterations,
+          kdfSalt,
+        }),
+      });
+    }
+
+    // Large vaults stage item chunks server-side first so live ciphertext only updates on atomic commit
+    const effectiveRotationId = rotationId || generateSecureId();
+    const totalBatches = Math.ceil(items.length / CHUNK_SIZE);
+    for (let i = 0; i < items.length; i += CHUNK_SIZE) {
+      const batch = items.slice(i, i + CHUNK_SIZE);
+      const batchIndex = Math.floor(i / CHUNK_SIZE);
+      await this.request<{ success: boolean; staged: number }>("/api/vault/items/reencrypt", {
+        method: "POST",
+        body: JSON.stringify({
+          action: "stage_items",
+          rotationId: effectiveRotationId,
+          batchIndex,
+          totalBatches,
+          items: batch,
+        }),
+      });
+    }
+
+    return this.request<{ success: boolean; count: number; attachmentsUpdated?: number }>("/api/vault/items/reencrypt", {
+      method: "POST",
+      body: JSON.stringify({
+        action: "commit",
+        rotationId: effectiveRotationId,
+        items: [],
+        expectedBatches: totalBatches,
+        expectedItemCount: items.length,
+        stagedAttachmentTokens,
+        kdfIterations,
+        kdfSalt,
+      }),
+    });
+  }
+
+  /** List attachments for a vault entry (GET /api/vault/attachments?vaultItemId=...) */
+  async getAttachments(vaultItemId: string): Promise<Array<{ id: string; encryptedName: string; mimeType: string; sizeBytes: number; createdAt: string }>> {
+    const res = await this.request<{ attachments: Array<{ id: string; encryptedName: string; mimeType: string; sizeBytes: number; createdAt: string }> }>(
+      `/api/vault/attachments?vaultItemId=${encodeURIComponent(vaultItemId)}`
+    );
+    return res.attachments || [];
+  }
+
+  /** Upload an encrypted attachment (POST /api/vault/attachments) */
+  async uploadAttachment(formData: FormData): Promise<{ attachment: any }> {
+    const headers = await this.buildAuthHeaders();
     const response = await this.fetchImpl(`${this.baseUrl}/api/vault/attachments`, {
       method: "POST",
       headers,
@@ -223,23 +332,7 @@ export class VaultrApiClient {
 
   /** Download raw encrypted attachment bytes (GET /api/vault/attachments/:id/download) */
   async downloadAttachment(attachmentId: string): Promise<ArrayBuffer> {
-    const headers = new Headers();
-    if (this.baseUrl) {
-      headers.set("Origin", this.baseUrl);
-      headers.set("Referer", `${this.baseUrl}/`);
-    }
-    if (this.getToken) {
-      const token = await this.getToken();
-      if (token) {
-        headers.set("Authorization", `Bearer ${token}`);
-      }
-    }
-    if (this.getCookies) {
-      const cookieStr = await this.getCookies();
-      if (cookieStr) {
-        headers.set("Cookie", cookieStr);
-      }
-    }
+    const headers = await this.buildAuthHeaders();
     const response = await this.fetchImpl(`${this.baseUrl}/api/vault/attachments/${encodeURIComponent(attachmentId)}/download`, {
       method: "GET",
       headers,

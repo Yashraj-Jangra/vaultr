@@ -3,28 +3,8 @@
  * Portable across web, extensions, Node, and mobile.
  */
 
-// ── EFF Short Word List (200 words) ──────────────────────────────────────────
-const EFF_WORDS = [
-  "acid","aged","also","area","army","away","baby","back","ball","band",
-  "bank","base","bath","bear","beat","been","bell","best","bike","bill",
-  "bird","bite","blog","blue","boat","body","bomb","bone","book","boom",
-  "boot","bore","born","boss","both","bowl","bulk","burn","calm","came",
-  "card","care","cash","cast","cave","cell","chat","chef","chin","chip",
-  "city","clam","clan","clay","clip","club","clue","coal","coat","code",
-  "coil","cold","come","cone","cook","cool","cope","copy","core","corn",
-  "cost","cozy","crab","crew","crop","crow","cube","cure","cute","dark",
-  "dart","data","date","dawn","dead","deal","dear","deed","deep","deer",
-  "deny","desk","diet","dime","dire","dirt","dive","dock","dome","done",
-  "door","dose","dove","down","draw","drew","drop","drum","duck","dull",
-  "dump","dusk","dust","each","earn","ease","east","edge","emit","epic",
-  "even","ever","exam","face","fact","fail","fair","fall","fame","farm",
-  "fast","fate","feel","feet","fell","felt","file","fill","film","find",
-  "fine","fire","firm","fish","fist","fizz","flag","flat","flew","flip",
-  "flow","foam","fold","folk","fond","font","food","fool","ford","fore",
-  "fork","form","fort","foul","free","frog","from","fuel","full","fund",
-  "fuse","game","gang","gate","gave","gaze","gear","germ","gift","give",
-  "glad","glow","glue","goal","goat","gold","golf","good","grab","gram",
-];
+import { EFF_WORDS, EFF_WORD_SET } from "./eff-wordlist";
+export { EFF_WORDS };
 
 const LOWER  = "abcdefghijklmnopqrstuvwxyz";
 const UPPER  = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
@@ -60,6 +40,44 @@ export interface PatternOptions {
   pattern: string;
 }
 
+/**
+ * Normalizes RandomOptions so total enabled class minimums never exceed target length.
+ * Preserves disabled class preferences while keeping active minimums feasible.
+ */
+export function normalizeRandomOptions(opts: RandomOptions, perClassCap = 8): RandomOptions {
+  const safeLen = Math.max(1, Math.floor(opts.length));
+  const pairs = [
+    ["useUpper", "minUpper"],
+    ["useDigits", "minDigits"],
+    ["useSymbols", "minSymbols"],
+  ] as const;
+
+  const next: RandomOptions = { ...opts, length: safeLen };
+  for (const [, minKey] of pairs) {
+    next[minKey] = Math.max(0, Math.min(perClassCap, Math.floor(next[minKey] || 0)));
+  }
+
+  let activeTotal = pairs.reduce(
+    (sum, [enabledKey, minKey]) => sum + (next[enabledKey] ? next[minKey] : 0),
+    0
+  );
+  while (activeTotal > safeLen) {
+    let maxKey: "minUpper" | "minDigits" | "minSymbols" | null = null;
+    let maxVal = 0;
+    for (const [enabledKey, minKey] of pairs) {
+      if (next[enabledKey] && next[minKey] > maxVal) {
+        maxVal = next[minKey];
+        maxKey = minKey;
+      }
+    }
+    if (!maxKey || maxVal <= 0) break;
+    next[maxKey] = maxVal - 1;
+    activeTotal--;
+  }
+
+  return next;
+}
+
 function secureRandInt(max: number): number {
   const cryptoObj =
     (typeof globalThis !== "undefined" && globalThis.crypto) ||
@@ -90,7 +108,26 @@ function shuffleString(str: string): string {
   return arr.join("");
 }
 
+function generatePronounceable(length: number, exclude: string): string {
+  const ex = new Set(exclude.split(""));
+  const vAll = "aeiou".split("").filter((ch) => !ex.has(ch)).join("") || "aeiou";
+  const cAll = "bcdfghjklmnpqrstvwxyz".split("").filter((ch) => !ex.has(ch)).join("") || "bcdfghjklmnpqrstvwxyz";
+  let result = "";
+  let useVowel = secureRandInt(2) === 0;
+  for (let i = 0; i < length; i++) {
+    result += secureChoice(useVowel ? vAll : cAll);
+    useVowel = !useVowel;
+  }
+  return result;
+}
+
 export function generateRandomPassword(opts: RandomOptions): string {
+  const targetLength = Math.max(1, Math.floor(opts.length));
+
+  if (opts.pronounceable) {
+    return generatePronounceable(targetLength, opts.exclude || "");
+  }
+
   let lowerSet  = LOWER;
   let upperSet  = UPPER;
   let digitSet  = DIGITS;
@@ -110,32 +147,54 @@ export function generateRandomPassword(opts: RandomOptions): string {
   if (opts.useDigits)  pool += digitSet;
   if (opts.useSymbols) pool += symbolSet;
 
-  if (!pool) pool = lowerSet;
+  if (!pool) pool = lowerSet || LOWER;
 
-  const result: string[] = [];
-
+  const minSpecs: Array<{ charset: string; count: number }> = [];
   if (opts.useUpper && opts.minUpper > 0 && upperSet.length > 0) {
-    for (let i = 0; i < opts.minUpper; i++) result.push(secureChoice(upperSet));
+    minSpecs.push({ charset: upperSet, count: Math.floor(opts.minUpper) });
   }
   if (opts.useDigits && opts.minDigits > 0 && digitSet.length > 0) {
-    for (let i = 0; i < opts.minDigits; i++) result.push(secureChoice(digitSet));
+    minSpecs.push({ charset: digitSet, count: Math.floor(opts.minDigits) });
   }
   if (opts.useSymbols && opts.minSymbols > 0 && symbolSet.length > 0) {
-    for (let i = 0; i < opts.minSymbols; i++) result.push(secureChoice(symbolSet));
+    minSpecs.push({ charset: symbolSet, count: Math.floor(opts.minSymbols) });
   }
 
-  while (result.length < opts.length) {
+  // Round-robin allocate guaranteed minimums before filling to targetLength so slicing never drops required classes.
+  const allocated = new Array<number>(minSpecs.length).fill(0);
+  let remainingSlots = targetLength;
+  let progress = true;
+  while (remainingSlots > 0 && progress) {
+    progress = false;
+    for (let idx = 0; idx < minSpecs.length && remainingSlots > 0; idx++) {
+      if (allocated[idx] < minSpecs[idx].count) {
+        allocated[idx]++;
+        remainingSlots--;
+        progress = true;
+      }
+    }
+  }
+
+  const result: string[] = [];
+  for (let idx = 0; idx < minSpecs.length; idx++) {
+    for (let c = 0; c < allocated[idx]; c++) {
+      result.push(secureChoice(minSpecs[idx].charset));
+    }
+  }
+
+  while (result.length < targetLength) {
     result.push(secureChoice(pool));
   }
 
-  return shuffleString(result.slice(0, opts.length).join(""));
+  return shuffleString(result.join(""));
 }
 
 export const generateRandom = generateRandomPassword;
 
 export function generatePassphrase(opts: PassphraseOptions): string {
+  const count = Math.max(1, Math.floor(opts.wordCount));
   const words: string[] = [];
-  for (let i = 0; i < opts.wordCount; i++) {
+  for (let i = 0; i < count; i++) {
     let word = EFF_WORDS[secureRandInt(EFF_WORDS.length)];
     if (opts.capitalize) {
       word = word.charAt(0).toUpperCase() + word.slice(1);
@@ -183,7 +242,30 @@ export function scorePassword(password: string): StrengthResult {
   if (/[0-9]/.test(password)) charsetSize += 10;
   if (/[^A-Za-z0-9]/.test(password)) charsetSize += 32;
 
-  const entropy = Math.log2(Math.max(charsetSize, 1)) * password.length;
+  const charEntropy = Math.log2(Math.max(charsetSize, 1)) * password.length;
+
+  // Avoid overestimating multi-word passphrases using raw character length.
+  let entropy = charEntropy;
+  const wordTokens = password
+    .split(/[\s\-_.,/|:;]+/)
+    .map((token) => token.trim())
+    .filter(Boolean);
+
+  if (
+    wordTokens.length >= 3 &&
+    wordTokens.every((token) => /^[A-Za-z]{3,}$/.test(token))
+  ) {
+    const effMatches = wordTokens.filter((token) => EFF_WORD_SET.has(token.toLowerCase())).length;
+    if (effMatches >= Math.ceil(wordTokens.length / 2) || effMatches >= 2) {
+      const bitsPerWord = Math.log2(EFF_WORDS.length);
+      const wordEntropy =
+        effMatches * bitsPerWord + (wordTokens.length - effMatches) * Math.log2(2048);
+      entropy = Math.min(charEntropy, wordEntropy);
+    } else {
+      entropy = Math.min(charEntropy, wordTokens.length * Math.log2(2048));
+    }
+  }
+
   const guesses = Math.pow(2, entropy);
   const seconds = guesses / 10_000_000_000;
 

@@ -1,7 +1,7 @@
 "use client";
 
 import React, { useState, useEffect, useMemo, useRef } from "react";
-import { type GeneratorMode } from "@/lib/generator";
+import { type GeneratorMode } from "@vaultr/core";
 
 export type CharClass = "lower" | "upper" | "digit" | "symbol";
 

@@ -119,17 +119,118 @@ export interface AppUser {
   email: string | null;
   displayName: string | null;
   photoURL: string | null;
+  twoFactorEnabled: boolean;
 }
 
 // ─── Hook ─────────────────────────────────────────────────────────────────────
+
+const PENDING_PROFILE_KEY_PREFIX = "vaultr_pending_profile_";
+
+interface PendingProfileSync {
+  email: string;
+  firstName?: string;
+  displayName?: string;
+}
+
+const pendingProfileSyncInFlight = new Map<string, Promise<void>>();
+
+function pendingProfileStorageKey(email: string): string {
+  return `${PENDING_PROFILE_KEY_PREFIX}${email.trim().toLowerCase()}`;
+}
+
+function writePendingProfile(payload: PendingProfileSync): void {
+  if (typeof window === "undefined") return;
+  try {
+    const cleanEmail = payload.email.trim().toLowerCase();
+    const normalized: PendingProfileSync = {
+      email: cleanEmail,
+      ...(payload.firstName ? { firstName: payload.firstName } : {}),
+      ...(payload.displayName ? { displayName: payload.displayName } : {}),
+    };
+    localStorage.setItem(pendingProfileStorageKey(cleanEmail), JSON.stringify(normalized));
+  } catch { /* ignore storage errors */ }
+}
+
+function readPendingProfileRaw(email: string): { raw: string; parsed: PendingProfileSync } | null {
+  if (typeof window === "undefined") return null;
+  try {
+    const key = pendingProfileStorageKey(email);
+    const raw = localStorage.getItem(key);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<PendingProfileSync>;
+    if (!parsed || typeof parsed.email !== "string") return null;
+    return {
+      raw,
+      parsed: {
+        email: parsed.email.trim().toLowerCase(),
+        ...(typeof parsed.firstName === "string" && parsed.firstName ? { firstName: parsed.firstName } : {}),
+        ...(typeof parsed.displayName === "string" && parsed.displayName ? { displayName: parsed.displayName } : {}),
+      },
+    };
+  } catch {
+    return null;
+  }
+}
+
+function clearPendingProfileIfUnchanged(email: string, expectedRaw: string): void {
+  if (typeof window === "undefined") return;
+  try {
+    const key = pendingProfileStorageKey(email);
+    if (localStorage.getItem(key) === expectedRaw) {
+      localStorage.removeItem(key);
+    }
+  } catch { /* ignore */ }
+}
+
+async function syncPendingProfileForEmail(email: string): Promise<void> {
+  const cleanEmail = email.trim().toLowerCase();
+  const existing = pendingProfileSyncInFlight.get(cleanEmail);
+  if (existing) return existing;
+
+  const run = (async () => {
+    const entry = readPendingProfileRaw(cleanEmail);
+    if (!entry || entry.parsed.email !== cleanEmail) return;
+    if (!entry.parsed.firstName && !entry.parsed.displayName) {
+      clearPendingProfileIfUnchanged(cleanEmail, entry.raw);
+      return;
+    }
+
+    try {
+      const res = await fetch("/api/vault/profile", {
+        method: "POST",
+        credentials: "include",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          ...(entry.parsed.firstName ? { firstName: entry.parsed.firstName } : {}),
+          ...(entry.parsed.displayName ? { displayName: entry.parsed.displayName } : {}),
+        }),
+      });
+      if (res.ok || res.status === 400) {
+        clearPendingProfileIfUnchanged(cleanEmail, entry.raw);
+      }
+    } catch {
+      // Keep pending payload so it retries once authenticated session/network recovers
+    }
+  })().finally(() => {
+    pendingProfileSyncInFlight.delete(cleanEmail);
+  });
+  pendingProfileSyncInFlight.set(cleanEmail, run);
+  return run;
+}
 
 // Watch auth even on routes where the vault provider is unmounted.
 export function VaultAuthObserver() {
   const { data: session, isPending } = authClient.useSession();
   const uid = session?.user?.id ?? null;
+  const email = session?.user?.email ?? null;
   useLayoutEffect(() => {
     if (!isPending) observeVaultAuthUser(uid);
   }, [uid, isPending]);
+  useEffect(() => {
+    if (!isPending && uid && email) {
+      void syncPendingProfileForEmail(email);
+    }
+  }, [isPending, uid, email]);
   return null;
 }
 
@@ -139,17 +240,19 @@ export const useAuth = () => {
   const [isAdmin,          setIsAdmin]          = useState(false);
   const [isAdminLoading,   setIsAdminLoading]   = useState(true);
   const [isAuthenticating, setIsAuthenticating] = useState(false);
+  const [twoFactorPending, setTwoFactorPending] = useState(false);
   const [error,            setError]            = useState<string | null>(null);
 
   // Map Better Auth session user → AppUser shape with useMemo to prevent infinite loops
   const user: AppUser | null = React.useMemo(() => {
     return session?.user
       ? {
-          id:          session.user.id,
-          uid:         session.user.id,   // alias — keeps old code working
-          email:       session.user.email ?? null,
-          displayName: session.user.name  ?? null,
-          photoURL:    rewriteAvatarUrl(session.user.image),
+          id:               session.user.id,
+          uid:              session.user.id,   // alias — keeps old code working
+          email:            session.user.email ?? null,
+          displayName:      session.user.name  ?? null,
+          photoURL:         rewriteAvatarUrl(session.user.image),
+          twoFactorEnabled: Boolean((session.user as { twoFactorEnabled?: boolean }).twoFactorEnabled),
         }
       : null;
   }, [session?.user]);
@@ -193,9 +296,14 @@ export const useAuth = () => {
   const login = useCallback(async (email: string, pass: string) => {
     setIsAuthenticating(true);
     setError(null);
+    setTwoFactorPending(false);
     try {
       const result = await authClient.signIn.email({ email, password: pass });
-      if (result.error) setError(friendly(result.error));
+      if (result.error) {
+        setError(friendly(result.error));
+      } else if ((result.data as { twoFactorRedirect?: boolean } | null)?.twoFactorRedirect) {
+        setTwoFactorPending(true);
+      }
     } catch (err) {
       setError(friendly(err));
     } finally {
@@ -203,23 +311,69 @@ export const useAuth = () => {
     }
   }, []);
 
+  const verifyTwoFactorCode = useCallback(
+    async (code: string, isBackupCode = false, trustDevice = true): Promise<boolean> => {
+      setIsAuthenticating(true);
+      setError(null);
+      try {
+        const result = isBackupCode
+          ? await authClient.twoFactor.verifyBackupCode({ code: code.trim(), trustDevice })
+          : await authClient.twoFactor.verifyTotp({ code: code.trim(), trustDevice });
+        if (result.error) {
+          setError(friendly(result.error));
+          return false;
+        }
+        setTwoFactorPending(false);
+        return true;
+      } catch (err) {
+        setError(friendly(err));
+        return false;
+      } finally {
+        setIsAuthenticating(false);
+      }
+    },
+    []
+  );
+
+  const cancelTwoFactor = useCallback(() => {
+    setTwoFactorPending(false);
+    setError(null);
+  }, []);
+
   const register = useCallback(
     async (
       email: string,
       pass: string,
       firstName?: string,
-      // eslint-disable-next-line @typescript-eslint/no-unused-vars
-      _username?: string
+      username?: string
     ) => {
       setIsAuthenticating(true);
       setError(null);
       try {
+        const cleanEmail = email.trim().toLowerCase();
+        const cleanFirst = firstName?.trim() || "";
+        const cleanUser = username?.trim() || "";
+        const displayName = cleanUser || cleanFirst || "";
+
         const result = await authClient.signUp.email({
           email,
           password: pass,
-          name: firstName ?? "",
+          name: displayName,
         });
-        if (result.error) setError(friendly(result.error));
+        if (result.error) {
+          setError(friendly(result.error));
+        } else if (cleanFirst || cleanUser) {
+          writePendingProfile({
+            email: cleanEmail,
+            ...(cleanFirst ? { firstName: cleanFirst } : {}),
+            ...(displayName ? { displayName } : {}),
+          });
+          // Sync now if verification isn't pending; otherwise VaultAuthObserver retries after verified sign-in
+          const hasImmediateToken = Boolean((result.data as { token?: string | null } | null)?.token);
+          if (hasImmediateToken) {
+            await syncPendingProfileForEmail(cleanEmail);
+          }
+        }
       } catch (err) {
         setError(friendly(err));
       } finally {
@@ -283,8 +437,11 @@ export const useAuth = () => {
     isAdminLoading,
     isAuthLoading,
     isAuthenticating,
+    twoFactorPending,
     error,
     login,
+    verifyTwoFactorCode,
+    cancelTwoFactor,
     register,
     googleLogin,
     resetPassword,

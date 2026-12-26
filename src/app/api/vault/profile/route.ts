@@ -3,9 +3,10 @@ export const runtime = "nodejs";
 import { NextRequest, NextResponse } from "next/server";
 import { verifyUserToken } from "@/lib/auth/verifyUser";
 import { db } from "@/db";
-import { userProfiles, vaultAttachments, vaultItems } from "@/db/schema";
+import { account, userProfiles, vaultAttachments, vaultItems } from "@/db/schema";
 import { eq, and, isNull, sql, sum } from "drizzle-orm";
 import { toPublicUrl } from "@/lib/storage";
+import { VAULTR_KDF_ITERATIONS_V1 } from "@vaultr/core";
 
 export async function GET(req: NextRequest) {
   try {
@@ -46,6 +47,12 @@ export async function GET(req: NextRequest) {
         .catch(() => {});
     }
 
+    const linkedAccounts = await db
+      .select({ providerId: account.providerId })
+      .from(account)
+      .where(eq(account.userId, user.id));
+    const providers = Array.from(new Set(linkedAccounts.map((a) => a.providerId).filter(Boolean)));
+
     return NextResponse.json({
       firstName: profile?.firstName ?? "",
       lastName: profile?.lastName ?? "",
@@ -53,6 +60,9 @@ export async function GET(req: NextRequest) {
       displayName: profile?.displayName ?? "",
       avatarUrl: toPublicUrl(profile?.avatarUrl) ?? "",
       lastPasswordChangedAt: profile?.lastPasswordChangedAt ? profile.lastPasswordChangedAt.toISOString() : null,
+      kdfIterations: profile?.kdfIterations ?? VAULTR_KDF_ITERATIONS_V1,
+      kdfSalt: profile?.kdfSalt ?? null,
+      providers,
       newDeviceEmailAlert: profile?.newDeviceEmailAlert ?? true,
       requireVerificationOnNew: profile?.requireVerificationOnNew ?? false,
       clipboardClearSeconds: profile?.clipboardClearSeconds ?? 0,
@@ -84,7 +94,16 @@ export async function POST(req: NextRequest) {
       requireVerificationOnNew,
       clipboardClearSeconds,
       autoLockMinutes,
+      kdfIterations,
+      kdfSalt,
     } = body;
+
+    if (kdfIterations !== undefined || kdfSalt !== undefined) {
+      return NextResponse.json(
+        { error: "KDF parameters can only be modified via atomic vault credential rotation" },
+        { status: 400 }
+      );
+    }
 
     const insertValues = {
       userId: user.id,
