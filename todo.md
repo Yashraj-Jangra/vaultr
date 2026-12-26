@@ -1,29 +1,29 @@
-## Current Session: Security Hardening Phases 1–6 (2026-12-25) · Branch: `dev` + Feature PR Branches
+## Current Session: Security Hardening Phases 1–6 Merged to `dev` (2026-12-26) · Branch: `dev`
 
 ### ✅ What Was Done
-- **Phase 1 — Core Domain & ReDoS Hardening (`sec/core-domain-redos-tests`, PR #100 -> `dev`)**:
+- **Phase 1 — Core Domain & ReDoS Hardening (`sec/core-domain-redos-tests`, PR #100 merged -> `dev`)**:
   - Addressed `#93` (CodeRabbit #6 — URL path `[db]` intranet host spoofing via bracket regex) and `#95` (CodeRabbit #4 — incomplete PSL multi-tenant autofill leak across hosting suffixes).
   - Hardened domain parsing/matching in `packages/core/src/domain.ts`, Password/TOTP URI parsing, and ReDoS-safe pattern checks (`#25`, `#26`, `#29`, `#32`, `#49`, `#50`).
-- **Phase 2 — Browser Extension Hardening (`sec/extension-hardening`, PR #101 -> `dev`)**:
+- **Phase 2 — Browser Extension Hardening (`sec/extension-hardening`, PR #101 merged -> `dev` `8d49a4f`)**:
   - Addressed `#90` (CodeRabbit #1 — forged origin WebAuthn signing + open shadow confirmation), `#91` (CodeRabbit #2 — open popout secret retention on lock), and `#44`–`#48`, `#59`.
-- **Phase 3 — Web API & Vault Surface Hardening (`sec/web-api-hardening`, PR #102 -> `dev`)**:
+- **Phase 3 — Web API & Vault Surface Hardening (`sec/web-api-hardening`, PR #102 merged -> `dev`)**:
   - Addressed `#31`, `#33`, `#35`, `#37`, `#38`, `#53`, plus CodeQL SSRF/CSP/headers/injection findings (`#96`–`#99`).
-- **Phase 4 — Admin, Storage & Backend Hardening (`sec/admin-backend-hardening`, PR #103 -> `dev`)**:
-  - Addressed admin API authorization, storage/S3 path sanitization, and backend validation findings (`#53` backend slices, SSRF/config hardening).
-- **Phase 5 — Mobile & Android Native Hardening (`sec/mobile-android-hardening`, PR #104 -> `dev`)**:
+- **Phase 4 — Admin, Storage & Backend Hardening (`sec/admin-backend-hardening`, PR #103 merged -> `dev`)**:
+  - Addressed admin API authorization, disabled-user Better Auth session hooks (`user.banned`), durable truncate/S3 cleanup, and backend validation findings.
+- **Phase 5 — Mobile & Android Native Hardening (`sec/mobile-android-hardening`, PR #104 merged -> `dev`)**:
   - Addressed `#92` (CodeRabbit #3 — resume heartbeat reviving expired native autofill session), `#94` (CodeRabbit #5 — display-name substring autofill matching exposing passwords to unrelated sites), and `#27`, `#28`, `#34`, `#39`.
-- **Phase 6 — KDF v2, Non-Extractable Sessions, Rotation & 2FA (`sec/crypto-session-hardening`, PR -> `dev`)**:
-  - **`#52`**: Consolidated password/passphrase/pronounceable generator into `@vaultr/core` (`packages/core/src/generator.ts`, `packages/core/src/eff-wordlist.ts` with 7,776 EFF words), fixed slice-before-shuffle class loss and conservative passphrase scoring, and removed duplicate `src/lib/generator.ts`.
-  - **`#51`**: Upgraded KDF default to 600,000 PBKDF2-SHA-256 iterations (`VAULTR_KDF_ITERATIONS_V2`), per-user `kdfSalt` + `kdfIterations` schema & migration `0010_kdf_iterations_and_salt.sql`, and portable `vaultr-enc2` encrypted backups across Web, Core, and Mobile.
-  - **`#36`**: Implemented shared `rotateVaultCredentials` (`packages/core/src/rotation.ts`), chunked batch item re-encryption (`<=250`), staged S3 attachment re-encryption (`/api/vault/attachments/[id]/reencrypt`) with signed staging tokens and atomic DB commit before old S3 key cleanup.
-  - **`#30` (`CodeQL #4`)**: Eliminated plaintext master password persistence in Web `sessionStorage` and Extension memory/storage using non-extractable WebCrypto `CryptoKey` objects persisted in IndexedDB (`vaultr_session_keys`, `vaultr_ext_session_keys`) bound to ephemeral session tokens.
-  - **`#40`–`#43`**: Added self-serve TOTP 2FA QR enrollment/backup codes (`src/app/settings/security/page.tsx`, `src/app/two-factor/page.tsx`), signed mobile 2FA challenge flow (`/api/auth/mobile-2fa`), signup pause checks, `username` persistence, `newDeviceEmailAlert` wiring (`src/lib/sessionMeta.ts`), reset-password copy warning, and removed mobile `"user_" + Date.now()` / `"vaultr_default_salt"` fallbacks.
+- **Phase 6 — KDF v2, Non-Extractable Sessions, Rotation & 2FA (`sec/crypto-session-hardening`, PR #105 merged -> `dev` `e874dce`)**:
+  - **`#52`**: Consolidated password/passphrase/pronounceable generator into `@vaultr/core` (`packages/core/src/generator.ts`, `packages/core/src/eff-wordlist.ts` with 7,776 EFF words), fixed slice-before-shuffle bugs, normalized UI minimum guarantees (`normalizeRandomOptions`), and removed duplicate `src/lib/generator.ts`.
+  - **`#51`**: Upgraded KDF default to 600,000 PBKDF2-SHA-256 iterations (`VAULTR_KDF_ITERATIONS_V2`), per-user `kdfSalt` + `kdfIterations` schema & migration `0010_kdf_iterations_and_salt.sql`, and portable `vaultr-enc2` encrypted backups with legacy v1 `0x32 0x00` salt overlap handling across Web, Core, and Mobile.
+  - **`#36`**: Implemented shared `rotateVaultCredentials` (`packages/core/src/rotation.ts`), staged `>250` item batches with server `rot-manifest:` verification, staged S3 attachment re-encryption (`/api/vault/attachments/[id]/reencrypt`) with quota reservations, signed single-use stage claims, `AbortSignal` pre-commit checks, and atomic DB/KDF commit.
+  - **`#30` (`CodeQL #4`)**: Replaced plaintext master password persistence in Web `sessionStorage` and Extension storage with non-extractable WebCrypto `CryptoKey` objects in IndexedDB (`vaultr_session_keys`, `vaultr_ext_session_keys`), scoped tab cleanups with orphan expiry sweeps, serialized extension session store ops, and validated restored session KDF params against server profiles (`VaultContext`, `service-worker.ts`).
+  - **`#40`–`#43`**: Added self-serve TOTP 2FA QR enrollment/backup codes, signed mobile 2FA challenge flow (`/api/auth/mobile-2fa`, `2fa-attempts-` companion record, cancellable UI verification), signup enumeration/profile isolation, per-email pending profile persistence, HTML-escaped email template variables (`emailTemplates.ts`), `newDeviceEmailAlert` wiring (`sessionMeta.ts`), snapshot-paired mobile offline KDF caches (`sync.ts`, `vaultStore.ts`), and preserved version at `0.2.14` (per user request).
+  - **CodeRabbit PR #105 Hardening (`8653fc3`, `7600e31`)**: Resolved all 29 initial findings and 8 follow-up review catches; verified `@vaultr/core` (`30/30` tests), Extension (`4/4` tests), root/mobile/extension `tsc --noEmit`, extension Webpack build, CodeQL, TruffleHog, and Dependency Review green.
 
 ### 🔜 What's Planned Next
-- Open and review/merge Phase 1–6 security PRs (`#100`–`#104` + Phase 6 PR) into `dev` (resolve `extension/src/background/service-worker.ts` `VERIFY_MASTER_PASSWORD` to call `verifyMasterPasswordCandidate` when combining `#101` and Phase 6).
 - Remaining deferred backlog items (Phase 7): `#54`–`#58`, `#60`, `#61` (pre-existing ESLint cleanup across legacy files).
-- Review and merge open Dependabot dependency PRs (`#64`–`#67`, `#69`, `#72`, `#74`–`#80`, `#82`–`#89`).
-- After verification on `dev`, ask before bumping version (`0.2.14` -> `0.3.0`) and opening the `dev -> main` release PR (using `Closes #<num>` to auto-close resolved issues on merge).
+- Review and merge open Dependabot dependency PRs targeting `dev` (`#64`–`#67`, `#69`, `#72`, `#74`–`#80`, `#82`–`#89`).
+- When ready, ask the user before bumping version (`0.2.14` -> `0.3.0`) and opening the `dev -> main` release PR (using `Closes #<num>` to auto-close resolved issues on merge).
 
 ---
 
