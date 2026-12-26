@@ -612,13 +612,11 @@ export const useVaultStore = create<VaultState>((set, get) => ({
         isLoading: false,
       });
     } catch (err: any) {
-      if (activeTwoFactorAttemptId === attemptId) {
-        activeTwoFactorAttemptId = null;
-        set({ isLoading: false });
-      }
       if (isStale()) {
         return;
       }
+      activeTwoFactorAttemptId = null;
+      set({ isLoading: false });
       throw err;
     }
   },
@@ -894,13 +892,45 @@ export const useVaultStore = create<VaultState>((set, get) => ({
   fetchItems: async () => {
     const api = getApiClient();
     const { accountUser } = get();
-    get().syncUserProfile();
+    const syncPromise = get().syncUserProfile().catch(() => {});
     try {
       const [items, serverFolders] = await Promise.all([
         api.getItems(),
         api.getFolders().catch(() => []),
+        syncPromise,
       ]);
-      await cacheVaultItems(items, accountUser?.id, getSnapshotKdfMeta(get()));
+
+      const latestState = get();
+      const unlockKdf = latestState.activeUnlockKdf;
+      const latestUser = latestState.accountUser;
+      const currentCryptoKey = latestState.cryptoKey;
+
+      // Validate that server KDF generation & fetched ciphertext still match the active unlock key before caching
+      if (latestState.isUnlocked && unlockKdf && latestUser?.id) {
+        const latestServerKdf = resolveKdfParams(latestUser.id, latestUser);
+        if (
+          latestServerKdf.iterations !== unlockKdf.iterations ||
+          latestServerKdf.salt !== unlockKdf.salt
+        ) {
+          console.warn("[VaultStore] Server KDF generation changed since unlock; locking stale session without overwriting snapshot.");
+          get().lock();
+          return;
+        }
+        const sampleItem = items.find((i) => !!i.encryptedBlob);
+        if (sampleItem && currentCryptoKey) {
+          try {
+            await decrypt(currentCryptoKey, sampleItem.encryptedBlob);
+          } catch {
+            console.warn("[VaultStore] Fetched ciphertext does not match active unlock key; locking stale session without overwriting snapshot.");
+            get().lock();
+            return;
+          }
+        }
+        await cacheVaultItems(items, latestUser.id, {
+          kdfIterations: unlockKdf.iterations,
+          kdfSalt: unlockKdf.salt,
+        });
+      }
 
       const cleanServerFolders = (serverFolders || []).map((f: any) => typeof f === "string" ? f : f?.name || f?.path || "").filter(Boolean);
       const cleanCurrentCustom = (get().customFolders || []).map((f: any) => typeof f === "string" ? f : f?.name || f?.path || "").filter(Boolean);

@@ -4,6 +4,7 @@ import {
   EFF_WORDS,
   VAULTR_KDF_ITERATIONS_V1,
   VAULTR_KDF_ITERATIONS_V2,
+  VaultrApiClient,
   decrypt,
   decryptBackupEnvelope,
   decryptBinary,
@@ -267,5 +268,48 @@ describe("@vaultr/core KDF v2 & Portable Backups (#51)", () => {
       /cancelled/i
     );
     assert.equal(committedCalled, false);
+  });
+
+  it("stages >250 item batches with expectedBatches/expectedItemCount before commit", async () => {
+    const calls: Array<Record<string, unknown>> = [];
+    const client = new VaultrApiClient({
+      baseUrl: "https://vault.example",
+      customFetch: async (_url, init) => {
+        calls.push(JSON.parse(String(init?.body || "{}")));
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ success: true, count: 251, staged: 250 }),
+        } as unknown as Response;
+      },
+    });
+
+    const items = Array.from({ length: 251 }, (_, idx) => ({
+      id: `00000000-0000-0000-0000-${String(idx).padStart(12, "0")}`,
+      encryptedBlob: `blob-${idx}`,
+    }));
+
+    await client.reencryptVault({
+      items,
+      kdfIterations: VAULTR_KDF_ITERATIONS_V2,
+      kdfSalt: "salt-251",
+    });
+
+    assert.equal(calls.length, 3);
+    assert.equal(calls[0].action, "stage_items");
+    assert.equal(calls[0].batchIndex, 0);
+    assert.equal(calls[0].totalBatches, 2);
+    assert.equal((calls[0].items as unknown[]).length, 250);
+
+    assert.equal(calls[1].action, "stage_items");
+    assert.equal(calls[1].batchIndex, 1);
+    assert.equal(calls[1].totalBatches, 2);
+    assert.equal((calls[1].items as unknown[]).length, 1);
+
+    assert.equal(calls[2].action, "commit");
+    assert.equal(calls[2].expectedBatches, 2);
+    assert.equal(calls[2].expectedItemCount, 251);
+    assert.equal(calls[2].rotationId, calls[0].rotationId);
+    assert.equal(calls[2].rotationId, calls[1].rotationId);
   });
 });

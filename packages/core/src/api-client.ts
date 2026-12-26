@@ -275,6 +275,7 @@ export class VaultrApiClient {
 
     // Large vaults stage item chunks server-side first so live ciphertext only updates on atomic commit
     const effectiveRotationId = rotationId || generateSecureId();
+    const totalBatches = Math.ceil(items.length / CHUNK_SIZE);
     for (let i = 0; i < items.length; i += CHUNK_SIZE) {
       const batch = items.slice(i, i + CHUNK_SIZE);
       const batchIndex = Math.floor(i / CHUNK_SIZE);
@@ -284,6 +285,7 @@ export class VaultrApiClient {
           action: "stage_items",
           rotationId: effectiveRotationId,
           batchIndex,
+          totalBatches,
           items: batch,
         }),
       });
@@ -295,6 +297,8 @@ export class VaultrApiClient {
         action: "commit",
         rotationId: effectiveRotationId,
         items: [],
+        expectedBatches: totalBatches,
+        expectedItemCount: items.length,
         stagedAttachmentTokens,
         kdfIterations,
         kdfSalt,

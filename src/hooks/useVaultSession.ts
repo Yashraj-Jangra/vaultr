@@ -33,8 +33,14 @@ export interface VaultSession {
 
 export interface SaveVaultSessionOptions {
   signal?: AbortSignal;
+  timeoutMinutes?: number;
   kdfIterations?: number | null;
   kdfSalt?: string | null;
+}
+
+interface StoredIdbSessionRecord {
+  cryptoKey: CryptoKey;
+  lastActiveAt: number;
 }
 
 // Monotonic per-user epoch so pending saves cannot recreate a locked/superseded session
@@ -87,13 +93,18 @@ function openSessionDb(): Promise<IDBDatabase | null> {
   });
 }
 
-async function idbPutKey(storageKey: string, cryptoKey: CryptoKey): Promise<boolean> {
+async function idbPutKey(
+  storageKey: string,
+  cryptoKey: CryptoKey,
+  lastActiveAt = Date.now()
+): Promise<boolean> {
   const db = await openSessionDb();
   if (!db) return false;
   return new Promise((resolve) => {
     try {
       const tx = db.transaction(IDB_STORE, "readwrite");
-      tx.objectStore(IDB_STORE).put(cryptoKey, storageKey);
+      const record: StoredIdbSessionRecord = { cryptoKey, lastActiveAt };
+      tx.objectStore(IDB_STORE).put(record, storageKey);
       tx.oncomplete = () => {
         db.close();
         resolve(true);
@@ -109,6 +120,23 @@ async function idbPutKey(storageKey: string, cryptoKey: CryptoKey): Promise<bool
   });
 }
 
+function isCryptoKeyLike(val: unknown): val is CryptoKey {
+  return Boolean(val && typeof val === "object" && "type" in val);
+}
+
+function unwrapIdbRecord(val: unknown): StoredIdbSessionRecord | null {
+  if (!val || typeof val !== "object") return null;
+  if (isCryptoKeyLike(val)) {
+    // Legacy bare CryptoKey without recorded timestamp
+    return { cryptoKey: val, lastActiveAt: 0 };
+  }
+  const rec = val as Partial<StoredIdbSessionRecord>;
+  if (isCryptoKeyLike(rec.cryptoKey) && typeof rec.lastActiveAt === "number") {
+    return { cryptoKey: rec.cryptoKey, lastActiveAt: rec.lastActiveAt };
+  }
+  return null;
+}
+
 async function idbGetKey(storageKey: string): Promise<CryptoKey | null> {
   const db = await openSessionDb();
   if (!db) return null;
@@ -117,8 +145,8 @@ async function idbGetKey(storageKey: string): Promise<CryptoKey | null> {
       const tx = db.transaction(IDB_STORE, "readonly");
       const req = tx.objectStore(IDB_STORE).get(storageKey);
       req.onsuccess = () => {
-        const val = req.result;
-        resolve(val && typeof val === "object" && "type" in val ? (val as CryptoKey) : null);
+        const unwrapped = unwrapIdbRecord(req.result);
+        resolve(unwrapped ? unwrapped.cryptoKey : null);
       };
       req.onerror = () => resolve(null);
       tx.oncomplete = () => db.close();
@@ -126,6 +154,82 @@ async function idbGetKey(storageKey: string): Promise<CryptoKey | null> {
     } catch {
       db.close();
       resolve(null);
+    }
+  });
+}
+
+async function idbTouchKey(storageKey: string, now: number): Promise<void> {
+  const db = await openSessionDb();
+  if (!db) return;
+  await new Promise<void>((resolve) => {
+    try {
+      const tx = db.transaction(IDB_STORE, "readwrite");
+      const store = tx.objectStore(IDB_STORE);
+      const req = store.get(storageKey);
+      req.onsuccess = () => {
+        const unwrapped = unwrapIdbRecord(req.result);
+        if (unwrapped) {
+          store.put({ cryptoKey: unwrapped.cryptoKey, lastActiveAt: now } satisfies StoredIdbSessionRecord, storageKey);
+        }
+      };
+      tx.oncomplete = () => {
+        db.close();
+        resolve();
+      };
+      tx.onerror = () => {
+        db.close();
+        resolve();
+      };
+    } catch {
+      db.close();
+      resolve();
+    }
+  });
+}
+
+async function idbSweepExpiredKeysForUser(
+  uid: string,
+  timeoutMinutes: number,
+  preserveStorageKey?: string
+): Promise<void> {
+  if (!(timeoutMinutes > 0)) return;
+  const db = await openSessionDb();
+  if (!db) return;
+  const prefix = `${uid}:`;
+  const maxMs = timeoutMinutes * 60 * 1000;
+  const now = Date.now();
+  await new Promise<void>((resolve) => {
+    try {
+      const tx = db.transaction(IDB_STORE, "readwrite");
+      const store = tx.objectStore(IDB_STORE);
+      const cursorReq = store.openCursor();
+      cursorReq.onsuccess = () => {
+        const cursor = cursorReq.result;
+        if (cursor) {
+          if (
+            typeof cursor.key === "string" &&
+            cursor.key.startsWith(prefix) &&
+            cursor.key !== preserveStorageKey
+          ) {
+            const unwrapped = unwrapIdbRecord(cursor.value);
+            if (!unwrapped || unwrapped.lastActiveAt === 0 || now - unwrapped.lastActiveAt > maxMs) {
+              cursor.delete();
+            }
+          }
+          cursor.continue();
+        }
+      };
+      tx.oncomplete = () => {
+        db.close();
+        resolve();
+      };
+      tx.onerror = () => {
+        db.close();
+        resolve();
+      };
+    } catch {
+      db.close();
+      resolve();
     }
   });
 }
@@ -199,15 +303,23 @@ export async function saveVaultSession(
   const sessionId = generateSecureId();
   const storageKey = idbKey(uid, sessionId);
 
-  if (typeof previousMeta?.sessionId === "string" && previousMeta.sessionId) {
-    await idbDeleteKey(idbKey(uid, previousMeta.sessionId));
+  const previousStorageKey =
+    typeof previousMeta?.sessionId === "string" && previousMeta.sessionId
+      ? idbKey(uid, previousMeta.sessionId)
+      : undefined;
+  if (previousStorageKey) {
+    await idbDeleteKey(previousStorageKey);
+  }
+  if (typeof options?.timeoutMinutes === "number" && options.timeoutMinutes > 0) {
+    await idbSweepExpiredKeysForUser(uid, options.timeoutMinutes, storageKey);
   }
 
   if (options?.signal?.aborted || sessionSaveEpochs.get(uid) !== epoch) {
     return;
   }
 
-  const saved = await idbPutKey(storageKey, cryptoKey);
+  const now = Date.now();
+  const saved = await idbPutKey(storageKey, cryptoKey, now);
   if (!saved) {
     if (sessionSaveEpochs.get(uid) === epoch) {
       try { sessionStorage.removeItem(sessionKey(uid)); } catch { /* ignore */ }
@@ -222,7 +334,7 @@ export async function saveVaultSession(
 
   const meta: StoredSessionMeta = {
     sessionId,
-    unlockedAt: Date.now(),
+    unlockedAt: now,
     ...(options?.kdfIterations !== undefined ? { kdfIterations: options.kdfIterations } : {}),
     ...(options?.kdfSalt !== undefined ? { kdfSalt: options.kdfSalt } : {}),
   };
@@ -238,7 +350,8 @@ export async function loadVaultSession(
   try {
     const raw = sessionStorage.getItem(sessionKey(uid));
     if (!raw) {
-      // Do not wipe IndexedDB records here: other open tabs may still hold active keys for this user.
+      // Expire orphaned IndexedDB records independently of sessionStorage while preserving live sibling sessions.
+      await idbSweepExpiredKeysForUser(uid, timeoutMinutes);
       return null;
     }
 
@@ -249,6 +362,7 @@ export async function loadVaultSession(
       if (meta && typeof meta.sessionId === "string" && meta.sessionId) {
         await idbDeleteKey(idbKey(uid, meta.sessionId));
       }
+      await idbSweepExpiredKeysForUser(uid, timeoutMinutes);
       return null;
     }
 
@@ -258,11 +372,14 @@ export async function loadVaultSession(
       const maxMs = timeoutMinutes * 60 * 1000;
       if (ageMs > maxMs) {
         await clearVaultSession(uid);
+        await idbSweepExpiredKeysForUser(uid, timeoutMinutes);
         return null;
       }
     }
 
-    const key = await idbGetKey(idbKey(uid, meta.sessionId));
+    const activeStorageKey = idbKey(uid, meta.sessionId);
+    await idbSweepExpiredKeysForUser(uid, timeoutMinutes, activeStorageKey);
+    const key = await idbGetKey(activeStorageKey);
     if (!key) {
       sessionStorage.removeItem(sessionKey(uid));
       return null;
@@ -297,6 +414,7 @@ export function refreshVaultSession(uid: string, force = false): void {
       unlockedAt: now,
     };
     sessionStorage.setItem(sessionKey(uid), JSON.stringify(updated));
+    void idbTouchKey(idbKey(uid, meta.sessionId), now);
     lastRefreshTime = now;
   } catch {
     // ignore

@@ -146,7 +146,13 @@ export function VaultProvider({ children }: { children: React.ReactNode }) {
   const { encrypt, decrypt } = useCrypto();
 
   const [items, setItems] = useState<VaultItem[]>([]);
-  const [vaultKey, setVaultKey] = useState<{ key: CryptoKey; uid: string; signal: AbortSignal } | null>(null);
+  const [vaultKey, setVaultKey] = useState<{
+    key: CryptoKey;
+    uid: string;
+    signal: AbortSignal;
+    kdf: KdfParams;
+    fromSession?: boolean;
+  } | null>(null);
   const cryptoKey = vaultKey && vaultKey.uid === user?.id && !vaultKey.signal.aborted ? vaultKey.key : null;
   const [isLoading, setIsLoading] = useState(true);
   const [isRestoring, setIsRestoring] = useState(true);
@@ -183,13 +189,28 @@ export function VaultProvider({ children }: { children: React.ReactNode }) {
       .then((res) => (res.ok ? res.json() : Promise.reject(new Error(`profile ${res.status}`))))
       .then((data) => {
         if (cancelled || kdfGenRef.current !== reqGen) return;
+        const loadedProfile = {
+          kdfIterations: data.kdfIterations ?? null,
+          kdfSalt: data.kdfSalt ?? null,
+        };
         setKdfState({
           uid,
           status: "loaded",
-          profile: {
-            kdfIterations: data.kdfIterations ?? null,
-            kdfSalt: data.kdfSalt ?? null,
-          },
+          profile: loadedProfile,
+        });
+        // Reject a restored session key if live profile parameters changed on another device
+        const liveKdf = resolveKdfParams(uid, loadedProfile);
+        setVaultKey((prev) => {
+          if (
+            prev &&
+            prev.uid === uid &&
+            prev.fromSession &&
+            (prev.kdf.iterations !== liveKdf.iterations || prev.kdf.salt !== liveKdf.salt)
+          ) {
+            void clearVaultSession(uid);
+            return null;
+          }
+          return prev;
         });
       })
       .catch(() => {
@@ -361,23 +382,49 @@ export function VaultProvider({ children }: { children: React.ReactNode }) {
     (async () => {
       try {
         const session = await loadVaultSession(uid, autoLockMinutes);
-        if (session && !cancelled && !signal.aborted) {
-          setVaultKey({ key: session.cryptoKey, uid, signal });
-          if (session.kdfIterations !== undefined) {
-            setKdfState((prev) =>
-              prev.uid === uid && prev.status === "loaded"
-                ? prev
-                : {
-                    uid,
-                    status: "loaded",
-                    profile: {
-                      kdfIterations: session.kdfIterations ?? null,
-                      kdfSalt: session.kdfSalt ?? null,
-                    },
-                  }
-            );
+        if (!session || cancelled || signal.aborted) return;
+
+        // Verify saved session KDF parameters match live server profile before exposing the key
+        let serverProfile: { kdfIterations?: number | null; kdfSalt?: string | null } | null = null;
+        const snap = kdfStateRef.current;
+        if (snap.uid === uid && snap.status === "loaded" && snap.profile) {
+          serverProfile = snap.profile;
+        } else {
+          const restoreGen = ++kdfGenRef.current;
+          try {
+            const profRes = await fetch("/api/vault/profile", { credentials: "include" });
+            if (profRes.ok) {
+              const profData = await profRes.json();
+              serverProfile = {
+                kdfIterations: profData.kdfIterations ?? null,
+                kdfSalt: profData.kdfSalt ?? null,
+              };
+              if (!cancelled && !signal.aborted && kdfGenRef.current === restoreGen) {
+                setKdfState({ uid, status: "loaded", profile: serverProfile });
+              }
+            }
+          } catch {
+            // Cannot verify against server right now; reject restoration cleanly
           }
         }
+
+        if (cancelled || signal.aborted) return;
+        if (!serverProfile || session.kdfIterations === undefined) {
+          await clearVaultSession(uid);
+          return;
+        }
+
+        const savedKdf = resolveKdfParams(uid, {
+          kdfIterations: session.kdfIterations ?? null,
+          kdfSalt: session.kdfSalt ?? null,
+        });
+        const liveKdf = resolveKdfParams(uid, serverProfile);
+        if (savedKdf.iterations !== liveKdf.iterations || savedKdf.salt !== liveKdf.salt) {
+          await clearVaultSession(uid);
+          return;
+        }
+
+        setVaultKey({ key: session.cryptoKey, uid, signal, kdf: liveKdf, fromSession: true });
       } catch {
         if (!cancelled && !signal.aborted) await clearVaultSession(uid);
       } finally {
@@ -510,13 +557,14 @@ export function VaultProvider({ children }: { children: React.ReactNode }) {
     }
 
     if (signal.aborted) return;
-    setVaultKey({ key, uid: user.id, signal });
+    setVaultKey({ key, uid: user.id, signal, kdf: effectiveKdf });
     await saveVaultSession(user.id, key, {
       signal,
+      timeoutMinutes: autoLockMinutes,
       kdfIterations: effectiveKdf.iterations,
       kdfSalt: effectiveKdf.salt,
     });
-  }, [user, items, decrypt]);
+  }, [user, items, decrypt, autoLockMinutes]);
 
   const applyRotatedKey = useCallback(async (
     newKey: CryptoKey,
@@ -547,13 +595,19 @@ export function VaultProvider({ children }: { children: React.ReactNode }) {
       );
     }
 
-    setVaultKey({ key: newKey, uid: user.id, signal });
-    const kdfSnap = nextProfile ? resolveKdfParams(user.id, nextProfile) : undefined;
+    const activeSnap = kdfStateRef.current;
+    const resolvedKdf = resolveKdfParams(
+      user.id,
+      nextProfile ?? (activeSnap.uid === user.id ? activeSnap.profile : null)
+    );
+    setVaultKey({ key: newKey, uid: user.id, signal, kdf: resolvedKdf });
     await saveVaultSession(user.id, newKey, {
       signal,
-      ...(kdfSnap ? { kdfIterations: kdfSnap.iterations, kdfSalt: kdfSnap.salt } : {}),
+      timeoutMinutes: autoLockMinutes,
+      kdfIterations: resolvedKdf.iterations,
+      kdfSalt: resolvedKdf.salt,
     });
-  }, [user?.id]);
+  }, [user?.id, autoLockMinutes]);
 
   const lock = useCallback(() => {
     setVaultKey(null);

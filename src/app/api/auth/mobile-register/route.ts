@@ -3,7 +3,7 @@ import { z } from "zod";
 import { auth } from "@/lib/auth/auth";
 import { APIError } from "better-auth/api";
 import { db } from "@/db";
-import { configSystem, userProfiles } from "@/db/schema";
+import { configSystem, user as userTable, userProfiles } from "@/db/schema";
 import { eq } from "drizzle-orm";
 import { VAULTR_KDF_ITERATIONS_V1 } from "@vaultr/core";
 
@@ -60,24 +60,36 @@ export async function POST(req: NextRequest) {
     });
 
     if (data?.user?.id) {
-      const updateSet: { firstName?: string; displayName?: string } = {
-        ...(firstName ? { firstName } : {}),
-        ...(displayName ? { displayName } : {}),
-      };
-      const baseInsert = db.insert(userProfiles).values({
-        userId: data.user.id,
-        firstName: firstName || null,
-        displayName: displayName || null,
-        kdfIterations: VAULTR_KDF_ITERATIONS_V1,
-      });
+      try {
+        const [persistedUser] = await db
+          .select({ id: userTable.id })
+          .from(userTable)
+          .where(eq(userTable.id, data.user.id))
+          .limit(1);
 
-      if (Object.keys(updateSet).length > 0) {
-        await baseInsert.onConflictDoUpdate({
-          target: userProfiles.userId,
-          set: updateSet,
-        });
-      } else {
-        await baseInsert.onConflictDoNothing({ target: userProfiles.userId });
+        if (persistedUser) {
+          const updateSet: { firstName?: string; displayName?: string } = {
+            ...(firstName ? { firstName } : {}),
+            ...(displayName ? { displayName } : {}),
+          };
+          const baseInsert = db.insert(userProfiles).values({
+            userId: data.user.id,
+            firstName: firstName || null,
+            displayName: displayName || null,
+            kdfIterations: VAULTR_KDF_ITERATIONS_V1,
+          });
+
+          if (Object.keys(updateSet).length > 0) {
+            await baseInsert.onConflictDoUpdate({
+              target: userProfiles.userId,
+              set: updateSet,
+            });
+          } else {
+            await baseInsert.onConflictDoNothing({ target: userProfiles.userId });
+          }
+        }
+      } catch (profileErr) {
+        console.warn("[mobile-register] Profile persistence after signup failed cleanly:", profileErr);
       }
     }
 

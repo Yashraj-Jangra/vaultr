@@ -124,7 +124,7 @@ export interface AppUser {
 
 // ─── Hook ─────────────────────────────────────────────────────────────────────
 
-const PENDING_PROFILE_KEY = "vaultr_pending_profile";
+const PENDING_PROFILE_KEY_PREFIX = "vaultr_pending_profile_";
 
 interface PendingProfileSync {
   email: string;
@@ -132,46 +132,66 @@ interface PendingProfileSync {
   displayName?: string;
 }
 
-let pendingProfileSyncInFlight: Promise<void> | null = null;
+const pendingProfileSyncInFlight = new Map<string, Promise<void>>();
+
+function pendingProfileStorageKey(email: string): string {
+  return `${PENDING_PROFILE_KEY_PREFIX}${email.trim().toLowerCase()}`;
+}
 
 function writePendingProfile(payload: PendingProfileSync): void {
   if (typeof window === "undefined") return;
   try {
-    localStorage.setItem(PENDING_PROFILE_KEY, JSON.stringify(payload));
+    const cleanEmail = payload.email.trim().toLowerCase();
+    const normalized: PendingProfileSync = {
+      email: cleanEmail,
+      ...(payload.firstName ? { firstName: payload.firstName } : {}),
+      ...(payload.displayName ? { displayName: payload.displayName } : {}),
+    };
+    localStorage.setItem(pendingProfileStorageKey(cleanEmail), JSON.stringify(normalized));
   } catch { /* ignore storage errors */ }
 }
 
-function readPendingProfile(): PendingProfileSync | null {
+function readPendingProfileRaw(email: string): { raw: string; parsed: PendingProfileSync } | null {
   if (typeof window === "undefined") return null;
   try {
-    const raw = localStorage.getItem(PENDING_PROFILE_KEY);
+    const key = pendingProfileStorageKey(email);
+    const raw = localStorage.getItem(key);
     if (!raw) return null;
     const parsed = JSON.parse(raw) as Partial<PendingProfileSync>;
     if (!parsed || typeof parsed.email !== "string") return null;
     return {
-      email: parsed.email.toLowerCase(),
-      ...(typeof parsed.firstName === "string" && parsed.firstName ? { firstName: parsed.firstName } : {}),
-      ...(typeof parsed.displayName === "string" && parsed.displayName ? { displayName: parsed.displayName } : {}),
+      raw,
+      parsed: {
+        email: parsed.email.trim().toLowerCase(),
+        ...(typeof parsed.firstName === "string" && parsed.firstName ? { firstName: parsed.firstName } : {}),
+        ...(typeof parsed.displayName === "string" && parsed.displayName ? { displayName: parsed.displayName } : {}),
+      },
     };
   } catch {
     return null;
   }
 }
 
-function clearPendingProfile(): void {
+function clearPendingProfileIfUnchanged(email: string, expectedRaw: string): void {
   if (typeof window === "undefined") return;
   try {
-    localStorage.removeItem(PENDING_PROFILE_KEY);
+    const key = pendingProfileStorageKey(email);
+    if (localStorage.getItem(key) === expectedRaw) {
+      localStorage.removeItem(key);
+    }
   } catch { /* ignore */ }
 }
 
 async function syncPendingProfileForEmail(email: string): Promise<void> {
-  if (pendingProfileSyncInFlight) return pendingProfileSyncInFlight;
+  const cleanEmail = email.trim().toLowerCase();
+  const existing = pendingProfileSyncInFlight.get(cleanEmail);
+  if (existing) return existing;
+
   const run = (async () => {
-    const pending = readPendingProfile();
-    if (!pending || pending.email !== email.trim().toLowerCase()) return;
-    if (!pending.firstName && !pending.displayName) {
-      clearPendingProfile();
+    const entry = readPendingProfileRaw(cleanEmail);
+    if (!entry || entry.parsed.email !== cleanEmail) return;
+    if (!entry.parsed.firstName && !entry.parsed.displayName) {
+      clearPendingProfileIfUnchanged(cleanEmail, entry.raw);
       return;
     }
 
@@ -181,20 +201,20 @@ async function syncPendingProfileForEmail(email: string): Promise<void> {
         credentials: "include",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          ...(pending.firstName ? { firstName: pending.firstName } : {}),
-          ...(pending.displayName ? { displayName: pending.displayName } : {}),
+          ...(entry.parsed.firstName ? { firstName: entry.parsed.firstName } : {}),
+          ...(entry.parsed.displayName ? { displayName: entry.parsed.displayName } : {}),
         }),
       });
       if (res.ok || res.status === 400) {
-        clearPendingProfile();
+        clearPendingProfileIfUnchanged(cleanEmail, entry.raw);
       }
     } catch {
       // Keep pending payload so it retries once authenticated session/network recovers
     }
   })().finally(() => {
-    pendingProfileSyncInFlight = null;
+    pendingProfileSyncInFlight.delete(cleanEmail);
   });
-  pendingProfileSyncInFlight = run;
+  pendingProfileSyncInFlight.set(cleanEmail, run);
   return run;
 }
 

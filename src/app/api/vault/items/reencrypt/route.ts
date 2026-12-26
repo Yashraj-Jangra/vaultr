@@ -33,6 +33,7 @@ const StageItemsBodySchema = z.object({
   action: z.literal("stage_items"),
   rotationId: z.string().regex(ROTATION_ID_RE, "Invalid rotationId"),
   batchIndex: z.number().int().min(0).max(2000),
+  totalBatches: z.number().int().min(1).max(2001).optional(),
   items: z.array(ReencryptItemSchema).min(1).max(250),
 });
 
@@ -44,6 +45,8 @@ const CommitBodySchema = z
       .array(ReencryptItemSchema)
       .max(5000, "Maximum 5000 items per commit call")
       .default([]),
+    expectedBatches: z.number().int().min(0).max(2001).optional(),
+    expectedItemCount: z.number().int().min(0).max(500_000).optional(),
     stagedAttachmentTokens: z.array(z.string().min(1)).max(MAX_STAGED_ATTACHMENTS).optional(),
     kdfIterations: z.number().int().min(10_000).max(5_000_000).optional(),
     kdfSalt: z.string().min(1).max(256).nullable().optional(),
@@ -91,17 +94,65 @@ export async function POST(req: NextRequest) {
     // ── Path A: Stage a chunk of encrypted item blobs without touching live rows ──
     if (payload.action === "stage_items") {
       const now = new Date();
-      await db
-        .delete(verification)
-        .where(
-          and(
-            like(verification.identifier, `rot-items:${user.id}:%`),
-            lt(verification.expiresAt, now)
-          )
-        );
-
       const ident = `rot-items:${user.id}:${payload.rotationId}:${payload.batchIndex}`;
+      const manifestIdent = `rot-manifest:${user.id}:${payload.rotationId}`;
+      const expiresAt = new Date(Date.now() + STAGE_TTL_MS);
+
       await db.transaction(async (tx) => {
+        // Check whether any existing batch or manifest for this rotationId already expired
+        const existingThisRotation = await tx
+          .select({ identifier: verification.identifier, expiresAt: verification.expiresAt, value: verification.value })
+          .from(verification)
+          .where(
+            inArray(verification.identifier, [manifestIdent])
+          );
+        const expiredRotationBatches = await tx
+          .select({ identifier: verification.identifier })
+          .from(verification)
+          .where(
+            and(
+              like(verification.identifier, `rot-items:${user.id}:${payload.rotationId}:%`),
+              lt(verification.expiresAt, now)
+            )
+          )
+          .limit(1);
+
+        const manifestRow = existingThisRotation[0];
+        if ((manifestRow && manifestRow.expiresAt < now) || expiredRotationBatches.length > 0) {
+          await tx
+            .delete(verification)
+            .where(like(verification.identifier, `rot-items:${user.id}:${payload.rotationId}:%`));
+          await tx.delete(verification).where(eq(verification.identifier, manifestIdent));
+          throw new RotationHttpError(409, "Staged rotation expired; please restart rotation.");
+        }
+
+        // Prune unrelated expired item/manifest records cleanly
+        await tx
+          .delete(verification)
+          .where(and(like(verification.identifier, `rot-items:${user.id}:%`), lt(verification.expiresAt, now)));
+        await tx
+          .delete(verification)
+          .where(and(like(verification.identifier, `rot-manifest:${user.id}:%`), lt(verification.expiresAt, now)));
+
+        if (payload.totalBatches !== undefined) {
+          if (manifestRow) {
+            const parsedManifest = JSON.parse(manifestRow.value) as { totalBatches?: number };
+            if (parsedManifest.totalBatches !== payload.totalBatches) {
+              throw new RotationHttpError(409, "Mismatched batch manifest for rotation.");
+            }
+          } else {
+            if (payload.batchIndex > 0) {
+              throw new RotationHttpError(409, "Missing or expired initial rotation manifest; please restart rotation.");
+            }
+            await tx.insert(verification).values({
+              id: randomUUID(),
+              identifier: manifestIdent,
+              value: JSON.stringify({ totalBatches: payload.totalBatches }),
+              expiresAt,
+            });
+          }
+        }
+
         await tx.delete(verification).where(eq(verification.identifier, ident));
         await tx.insert(verification).values({
           id: randomUUID(),
@@ -110,7 +161,7 @@ export async function POST(req: NextRequest) {
             batchIndex: payload.batchIndex,
             items: payload.items,
           }),
-          expiresAt: new Date(Date.now() + STAGE_TTL_MS),
+          expiresAt,
         });
       });
 
@@ -123,7 +174,7 @@ export async function POST(req: NextRequest) {
     }
 
     // ── Path B: Single atomic commit across all staged items, attachments, and KDF ──
-    const { items, stagedAttachmentTokens, kdfIterations, kdfSalt, rotationId } = payload;
+    const { items, stagedAttachmentTokens, kdfIterations, kdfSalt, rotationId, expectedBatches, expectedItemCount } = payload;
 
     const verifiedClaims: StagedAttachmentClaim[] = [];
     const seenAttachmentIds = new Set<string>();
@@ -159,13 +210,23 @@ export async function POST(req: NextRequest) {
 
     await db.transaction(async (tx) => {
       const now = new Date();
-      // 1. Collect & consume any staged item batches for this rotationId
+      // 1. Collect & consume any staged item batches + manifest for this rotationId
       const itemMap = new Map<string, string>();
       if (rotationId) {
-        const stagedRows = await tx
-          .delete(verification)
-          .where(like(verification.identifier, `rot-items:${user.id}:${rotationId}:%`))
-          .returning();
+        const manifestIdent = `rot-manifest:${user.id}:${rotationId}`;
+        const [manifestRows, stagedRows] = await Promise.all([
+          tx.delete(verification).where(eq(verification.identifier, manifestIdent)).returning(),
+          tx.delete(verification).where(like(verification.identifier, `rot-items:${user.id}:${rotationId}:%`)).returning(),
+        ]);
+
+        let manifestTotalBatches: number | null = null;
+        if (manifestRows.length > 0) {
+          if (manifestRows[0].expiresAt < now) {
+            throw new RotationHttpError(409, "Staged rotation manifest expired; please retry.");
+          }
+          const manifestData = JSON.parse(manifestRows[0].value) as { totalBatches?: number };
+          manifestTotalBatches = typeof manifestData.totalBatches === "number" ? manifestData.totalBatches : null;
+        }
 
         const parsedBatches: Array<{ batchIndex: number; items: Array<{ id: string; encryptedBlob: string }> }> = [];
         for (const row of stagedRows) {
@@ -178,12 +239,33 @@ export async function POST(req: NextRequest) {
           };
           parsedBatches.push(batchData);
         }
+
+        const requiredBatches = expectedBatches ?? manifestTotalBatches;
+        if (requiredBatches !== null && requiredBatches > 0) {
+          if (manifestTotalBatches !== null && expectedBatches !== undefined && manifestTotalBatches !== expectedBatches) {
+            throw new RotationHttpError(409, "Staged rotation manifest mismatch; rotation aborted.");
+          }
+          const seenBatchIndices = new Set(parsedBatches.map((b) => b.batchIndex));
+          for (let b = 0; b < requiredBatches; b++) {
+            if (!seenBatchIndices.has(b)) {
+              throw new RotationHttpError(409, `Incomplete staged rotation: missing item batch ${b}; rotation aborted.`);
+            }
+          }
+          if (parsedBatches.length !== requiredBatches) {
+            throw new RotationHttpError(409, "Unexpected staged item batch count; rotation aborted.");
+          }
+        } else if (parsedBatches.length > 0 && manifestTotalBatches === null) {
+          throw new RotationHttpError(409, "Missing or expired rotation manifest; please retry.");
+        }
+
         parsedBatches.sort((a, b) => a.batchIndex - b.batchIndex);
         for (const batch of parsedBatches) {
           for (const it of batch.items) {
             itemMap.set(it.id, it.encryptedBlob);
           }
         }
+      } else if (expectedBatches !== undefined && expectedBatches > 0) {
+        throw new RotationHttpError(409, "Missing rotationId for staged batches.");
       }
 
       for (const it of items) {
@@ -194,6 +276,10 @@ export async function POST(req: NextRequest) {
         id,
         encryptedBlob,
       }));
+
+      if (expectedItemCount !== undefined && combinedItems.length !== expectedItemCount) {
+        throw new RotationHttpError(409, "Incomplete rotation item set; rotation aborted without changes.");
+      }
 
       // 2. Consume & validate staged attachment claims against locked attachment rows
       if (verifiedClaims.length > 0) {
