@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
+import { z } from "zod";
 import { auth } from "@/lib/auth/auth";
 import { APIError } from "better-auth/api";
 import { db } from "@/db";
@@ -7,6 +8,13 @@ import { eq } from "drizzle-orm";
 import { VAULTR_KDF_ITERATIONS_V1 } from "@vaultr/core";
 
 export const runtime = "nodejs";
+
+const MobileRegisterBodySchema = z.object({
+  email: z.string().trim().min(1, "Email is required"),
+  password: z.string().min(1, "Password is required"),
+  name: z.string().nullable().optional(),
+  username: z.string().nullable().optional(),
+});
 
 export async function POST(req: NextRequest) {
   try {
@@ -23,36 +31,54 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const body = await req.json();
-    const firstName = typeof body.name === "string" ? body.name.trim() : "";
-    const username = typeof body.username === "string" ? body.username.trim() : "";
+    let rawBody: unknown;
+    try {
+      rawBody = await req.json();
+    } catch {
+      return NextResponse.json({ error: "Invalid JSON body" }, { status: 400 });
+    }
+
+    const parsed = MobileRegisterBodySchema.safeParse(rawBody);
+    if (!parsed.success) {
+      return NextResponse.json(
+        { error: "Validation failed", details: parsed.error.flatten().fieldErrors },
+        { status: 400 }
+      );
+    }
+
+    const firstName = parsed.data.name ? parsed.data.name.trim() : "";
+    const username = parsed.data.username ? parsed.data.username.trim() : "";
     const displayName = username || firstName;
 
     const data = await auth.api.signUpEmail({
       body: {
-        email: body.email,
-        password: body.password,
-        name: displayName || body.email,
+        email: parsed.data.email,
+        password: parsed.data.password,
+        name: displayName || parsed.data.email,
       },
       headers: req.headers,
     });
 
     if (data?.user?.id) {
-      await db
-        .insert(userProfiles)
-        .values({
-          userId: data.user.id,
-          firstName: firstName || null,
-          displayName: displayName || null,
-          kdfIterations: VAULTR_KDF_ITERATIONS_V1,
-        })
-        .onConflictDoUpdate({
+      const updateSet: { firstName?: string; displayName?: string } = {
+        ...(firstName ? { firstName } : {}),
+        ...(displayName ? { displayName } : {}),
+      };
+      const baseInsert = db.insert(userProfiles).values({
+        userId: data.user.id,
+        firstName: firstName || null,
+        displayName: displayName || null,
+        kdfIterations: VAULTR_KDF_ITERATIONS_V1,
+      });
+
+      if (Object.keys(updateSet).length > 0) {
+        await baseInsert.onConflictDoUpdate({
           target: userProfiles.userId,
-          set: {
-            ...(firstName ? { firstName } : {}),
-            ...(displayName ? { displayName } : {}),
-          },
+          set: updateSet,
         });
+      } else {
+        await baseInsert.onConflictDoNothing({ target: userProfiles.userId });
+      }
     }
 
     return NextResponse.json({

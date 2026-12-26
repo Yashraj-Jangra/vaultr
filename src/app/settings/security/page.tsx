@@ -335,7 +335,7 @@ const CLIPBOARD_KEY = (uid: string) => `vaultr_clipboard_clear_s_${uid}`;
 
 export default function SecuritySettingsPage() {
   const { user } = useAuth();
-  const { items, cryptoKey, kdfParams, autoLockMinutes, setAutoLockMinutes, applyRotatedKey } = useVault();
+  const { items, cryptoKey, ensureKdfParams, autoLockMinutes, setAutoLockMinutes, applyRotatedKey } = useVault();
 
   // Change master password state
   const [oldPw, setOldPw] = useState("");
@@ -477,7 +477,8 @@ export default function SecuritySettingsPage() {
     setPwChanging(true);
 
     try {
-      const oldKey = await deriveKey(oldPw, kdfParams.salt, kdfParams.iterations);
+      const currentKdf = await ensureKdfParams();
+      const oldKey = await deriveKey(oldPw, currentKdf.salt, currentKdf.iterations);
 
       // Verify old key against any available vault item (active or trash)
       const sampleItem = items.find((i) => !!i.encryptedBlob);
@@ -511,6 +512,7 @@ export default function SecuritySettingsPage() {
         api,
         kdfIterations: nextIterations,
         kdfSalt: nextSalt,
+        signal,
         onItemProgress: (done, total) => {
           setPwDone(done);
           if (total > 0) setPwProgress(Math.round((done / total) * 100));
@@ -518,7 +520,7 @@ export default function SecuritySettingsPage() {
       });
 
       if (signal.aborted) return;
-      await applyRotatedKey(newKey, { iterations: nextIterations, salt: nextSalt });
+      await applyRotatedKey(newKey, { iterations: nextIterations, salt: nextSalt }, reEncryptedItems);
 
       const now = new Date().toISOString();
       setLastChanged(now);

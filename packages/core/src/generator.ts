@@ -40,6 +40,44 @@ export interface PatternOptions {
   pattern: string;
 }
 
+/**
+ * Normalizes RandomOptions so total enabled class minimums never exceed target length.
+ * Preserves disabled class preferences while keeping active minimums feasible.
+ */
+export function normalizeRandomOptions(opts: RandomOptions, perClassCap = 8): RandomOptions {
+  const safeLen = Math.max(1, Math.floor(opts.length));
+  const pairs = [
+    ["useUpper", "minUpper"],
+    ["useDigits", "minDigits"],
+    ["useSymbols", "minSymbols"],
+  ] as const;
+
+  const next: RandomOptions = { ...opts, length: safeLen };
+  for (const [, minKey] of pairs) {
+    next[minKey] = Math.max(0, Math.min(perClassCap, Math.floor(next[minKey] || 0)));
+  }
+
+  let activeTotal = pairs.reduce(
+    (sum, [enabledKey, minKey]) => sum + (next[enabledKey] ? next[minKey] : 0),
+    0
+  );
+  while (activeTotal > safeLen) {
+    let maxKey: "minUpper" | "minDigits" | "minSymbols" | null = null;
+    let maxVal = 0;
+    for (const [enabledKey, minKey] of pairs) {
+      if (next[enabledKey] && next[minKey] > maxVal) {
+        maxVal = next[minKey];
+        maxKey = minKey;
+      }
+    }
+    if (!maxKey || maxVal <= 0) break;
+    next[maxKey] = maxVal - 1;
+    activeTotal--;
+  }
+
+  return next;
+}
+
 function secureRandInt(max: number): number {
   const cryptoObj =
     (typeof globalThis !== "undefined" && globalThis.crypto) ||

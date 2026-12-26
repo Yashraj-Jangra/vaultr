@@ -123,9 +123,11 @@ async function lookupGeo(ip: string): Promise<{ country: string; city: string } 
     if (!res.ok) return null;
     const data = await res.json() as { status: string; country?: string; city?: string };
     if (data.status !== "success") return null;
+    const cleanGeo = (v: unknown) =>
+      typeof v === "string" ? v.replace(/[\r\n<>"]/g, "").trim().slice(0, 100) : "";
     return {
-      country: data.country ?? "",
-      city:    data.city    ?? "",
+      country: cleanGeo(data.country),
+      city:    cleanGeo(data.city),
     };
   } catch {
     return null;

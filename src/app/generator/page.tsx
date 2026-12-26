@@ -6,6 +6,7 @@ import { useRouter } from "next/navigation";
 import { Copy, Check, RefreshCw, Zap, ChevronDown, ChevronLeft, Shield, ArrowRight } from "lucide-react";
 import {
   generateRandom, generatePassphrase, generatePin, generatePattern,
+  normalizeRandomOptions,
   scorePassword,
   type GeneratorMode, type RandomOptions, type PassphraseOptions,
   type PinOptions, type PatternOptions, type StrengthResult,
@@ -147,12 +148,14 @@ function Spinner({
       <div className="flex items-center gap-2">
         <button
           onClick={() => onChange(Math.max(min, value - 1))}
-          className="w-6 h-6 rounded border border-[var(--border)] flex items-center justify-center text-neutral-500 hover:text-neutral-200 hover:border-neutral-600 transition-colors cursor-pointer text-[14px] leading-none"
+          disabled={value <= min}
+          className="w-6 h-6 rounded border border-[var(--border)] flex items-center justify-center text-neutral-500 hover:text-neutral-200 hover:border-neutral-600 transition-colors cursor-pointer text-[14px] leading-none disabled:opacity-30 disabled:cursor-not-allowed"
         >−</button>
         <span className="text-[13px] text-neutral-200 w-6 text-center tabular-nums font-mono">{value}</span>
         <button
           onClick={() => onChange(Math.min(max, value + 1))}
-          className="w-6 h-6 rounded border border-[var(--border)] flex items-center justify-center text-neutral-500 hover:text-neutral-200 hover:border-neutral-600 transition-colors cursor-pointer text-[14px] leading-none"
+          disabled={value >= max}
+          className="w-6 h-6 rounded border border-[var(--border)] flex items-center justify-center text-neutral-500 hover:text-neutral-200 hover:border-neutral-600 transition-colors cursor-pointer text-[14px] leading-none disabled:opacity-30 disabled:cursor-not-allowed"
         >+</button>
       </div>
     </div>
@@ -391,7 +394,7 @@ export default function StandaloneGeneratorPage() {
                   min={6}
                   max={64}
                   value={randOpts.length}
-                  onChange={e => setRandOpts(p => ({ ...p, length: +e.target.value }))}
+                  onChange={e => setRandOpts(p => normalizeRandomOptions({ ...p, length: +e.target.value }, 5))}
                   className="w-full accent-white cursor-pointer h-1.5 bg-neutral-800 rounded-lg appearance-none"
                 />
               </div>
@@ -403,57 +406,71 @@ export default function StandaloneGeneratorPage() {
                   <Chip
                     label="Uppercase (A–Z)"
                     active={randOpts.useUpper}
-                    onClick={() => setRandOpts(p => ({ ...p, useUpper: !p.useUpper }))}
+                    onClick={() => setRandOpts(p => normalizeRandomOptions({ ...p, useUpper: !p.useUpper }, 5))}
                   />
                   <Chip
                     label="Lowercase (a–z)"
                     active={randOpts.useLower}
-                    onClick={() => setRandOpts(p => ({ ...p, useLower: !p.useLower }))}
+                    onClick={() => setRandOpts(p => normalizeRandomOptions({ ...p, useLower: !p.useLower }, 5))}
                   />
                   <Chip
                     label="Numbers (0–9)"
                     active={randOpts.useDigits}
-                    onClick={() => setRandOpts(p => ({ ...p, useDigits: !p.useDigits }))}
+                    onClick={() => setRandOpts(p => normalizeRandomOptions({ ...p, useDigits: !p.useDigits }, 5))}
                   />
                   <Chip
                     label="Symbols (!@#$%^&*)"
                     active={randOpts.useSymbols}
-                    onClick={() => setRandOpts(p => ({ ...p, useSymbols: !p.useSymbols }))}
+                    onClick={() => setRandOpts(p => normalizeRandomOptions({ ...p, useSymbols: !p.useSymbols }, 5))}
                   />
                 </div>
               </div>
 
               {/* Minimum guarantees */}
-              <div className="space-y-3 pt-1 border-t border-[var(--border)]">
-                <span className="text-[12px] text-neutral-500 uppercase tracking-wider font-semibold">Minimum Guarantees</span>
-                {randOpts.useUpper && (
-                  <Spinner
-                    label="Min uppercase"
-                    value={randOpts.minUpper}
-                    min={0}
-                    max={5}
-                    onChange={v => setRandOpts(p => ({ ...p, minUpper: v }))}
-                  />
-                )}
-                {randOpts.useDigits && (
-                  <Spinner
-                    label="Min digits"
-                    value={randOpts.minDigits}
-                    min={0}
-                    max={5}
-                    onChange={v => setRandOpts(p => ({ ...p, minDigits: v }))}
-                  />
-                )}
-                {randOpts.useSymbols && (
-                  <Spinner
-                    label="Min symbols"
-                    value={randOpts.minSymbols}
-                    min={0}
-                    max={5}
-                    onChange={v => setRandOpts(p => ({ ...p, minSymbols: v }))}
-                  />
-                )}
-              </div>
+              {(() => {
+                const activeMinTotal =
+                  (randOpts.useUpper ? randOpts.minUpper : 0) +
+                  (randOpts.useDigits ? randOpts.minDigits : 0) +
+                  (randOpts.useSymbols ? randOpts.minSymbols : 0);
+                const maxUpper = Math.min(5, Math.max(0, randOpts.length - (activeMinTotal - randOpts.minUpper)));
+                const maxDigits = Math.min(5, Math.max(0, randOpts.length - (activeMinTotal - randOpts.minDigits)));
+                const maxSymbols = Math.min(5, Math.max(0, randOpts.length - (activeMinTotal - randOpts.minSymbols)));
+                return (
+                  <div className="space-y-3 pt-1 border-t border-[var(--border)]">
+                    <div className="flex items-center justify-between">
+                      <span className="text-[12px] text-neutral-500 uppercase tracking-wider font-semibold">Minimum Guarantees</span>
+                      <span className="text-[11px] font-mono text-neutral-500">{activeMinTotal}/{randOpts.length} reserved</span>
+                    </div>
+                    {randOpts.useUpper && (
+                      <Spinner
+                        label="Min uppercase"
+                        value={randOpts.minUpper}
+                        min={0}
+                        max={maxUpper}
+                        onChange={v => setRandOpts(p => normalizeRandomOptions({ ...p, minUpper: v }, 5))}
+                      />
+                    )}
+                    {randOpts.useDigits && (
+                      <Spinner
+                        label="Min digits"
+                        value={randOpts.minDigits}
+                        min={0}
+                        max={maxDigits}
+                        onChange={v => setRandOpts(p => normalizeRandomOptions({ ...p, minDigits: v }, 5))}
+                      />
+                    )}
+                    {randOpts.useSymbols && (
+                      <Spinner
+                        label="Min symbols"
+                        value={randOpts.minSymbols}
+                        min={0}
+                        max={maxSymbols}
+                        onChange={v => setRandOpts(p => normalizeRandomOptions({ ...p, minSymbols: v }, 5))}
+                      />
+                    )}
+                  </div>
+                );
+              })()}
             </>
           )}
 

@@ -358,16 +358,35 @@ export async function loadTemplate(key: TemplateKey): Promise<EmailTemplate> {
 
 // ─── Variable Substitution ────────────────────────────────────────────────────
 
+function escapeHtml(value: string): string {
+  return value.replace(/[&<>"']/g, (ch) => {
+    switch (ch) {
+      case "&": return "&amp;";
+      case "<": return "&lt;";
+      case ">": return "&gt;";
+      case '"': return "&quot;";
+      case "'": return "&#39;";
+      default: return ch;
+    }
+  });
+}
+
 export function renderTemplate(
   template: EmailTemplate,
   vars: Record<string, string>
 ): { subject: string; html: string; text: string } {
-  const replace = (str: string) =>
-    str.replace(/\{\{(\w+)\}\}/g, (_, key: string) => vars[key] ?? `{{${key}}}`);
+  const replacePlain = (str: string) =>
+    str.replace(/\{\{(\w+)\}\}/g, (_, key: string) =>
+      Object.prototype.hasOwnProperty.call(vars, key) ? vars[key] : `{{${key}}}`
+    );
+  const replaceHtml = (str: string) =>
+    str.replace(/\{\{(\w+)\}\}/g, (_, key: string) =>
+      Object.prototype.hasOwnProperty.call(vars, key) ? escapeHtml(vars[key]) : `{{${key}}}`
+    );
   return {
-    subject: replace(template.subject),
-    html:    replace(template.bodyHtml),
-    text:    replace(template.bodyText),
+    subject: replacePlain(template.subject),
+    html:    replaceHtml(template.bodyHtml),
+    text:    replacePlain(template.bodyText),
   };
 }
 

@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from "react";
+import React, { useState, useEffect, useRef } from "react";
 import {
   StyleSheet,
   Text,
@@ -46,6 +46,7 @@ export function AccountSettingsScreen({ navigation }: any) {
     accountUser,
     masterPassword,
     cryptoKey,
+    activeUnlockKdf,
     items,
     serverUrl,
     accountToken,
@@ -62,6 +63,8 @@ export function AccountSettingsScreen({ navigation }: any) {
   );
   const [imageError, setImageError] = useState(false);
   const [savingProfile, setSavingProfile] = useState(false);
+  const dirtyDisplayNameRef = useRef(false);
+  const dirtyDetailsRef = useRef({ firstName: false, lastName: false, phone: false });
 
   // Personal Details & Storage state
   const [firstName, setFirstName] = useState("");
@@ -86,7 +89,9 @@ export function AccountSettingsScreen({ navigation }: any) {
 
   useEffect(() => {
     if (accountUser) {
-      setDisplayName(accountUser.name || "");
+      if (!dirtyDisplayNameRef.current) {
+        setDisplayName(accountUser.name || "");
+      }
       const userImg = accountUser.image || accountUser.avatarUrl || "";
       if (userImg) {
         setPhotoURL(userImg);
@@ -118,14 +123,14 @@ export function AccountSettingsScreen({ navigation }: any) {
               const fn = data.firstName || "";
               const ln = data.lastName || "";
               const ph = data.phone || "";
-              setFirstName(fn);
-              setLastName(ln);
-              setPhone(ph);
+              if (!dirtyDetailsRef.current.firstName) setFirstName(fn);
+              if (!dirtyDetailsRef.current.lastName) setLastName(ln);
+              if (!dirtyDetailsRef.current.phone) setPhone(ph);
               setInitialDetails({ firstName: fn, lastName: ln, phone: ph });
               if (Array.isArray(data.providers)) {
                 setLinkedProviders(data.providers);
               }
-              if (data.displayName && !displayName) setDisplayName(data.displayName);
+              if (data.displayName && !displayName && !dirtyDisplayNameRef.current) setDisplayName(data.displayName);
               if (data.avatarUrl) {
                 setPhotoURL(data.avatarUrl);
                 setImageError(false);
@@ -272,6 +277,7 @@ export function AccountSettingsScreen({ navigation }: any) {
         } catch { }
       }
 
+      dirtyDisplayNameRef.current = false;
       vaultAlert.alert("Success", "Profile updated successfully.", undefined, { illustration: "completed-task_c11d" });
     } catch (e: any) {
       vaultAlert.alert("Error", e.message || "Failed to update profile.", undefined, { illustration: "cancel_k4w9" });
@@ -307,6 +313,7 @@ export function AccountSettingsScreen({ navigation }: any) {
           throw new Error(data.error || "Failed to save details");
         }
         setInitialDetails({ firstName: trimmedFirst, lastName: trimmedLast, phone: trimmedPhone });
+        dirtyDetailsRef.current = { firstName: false, lastName: false, phone: false };
       }
       vaultAlert.alert("Success", "Personal details saved successfully.", undefined, { illustration: "user-account_fvqa", glowColor: "rgba(167, 139, 250, 0.12)" });
     } catch (e: any) {
@@ -370,7 +377,7 @@ export function AccountSettingsScreen({ navigation }: any) {
 
     setMasterPwLoading(true);
     try {
-      const currentKdf = resolveKdfParams(accountUser.id, accountUser);
+      const currentKdf = activeUnlockKdf ?? resolveKdfParams(accountUser.id, accountUser);
       const oldKey = await deriveKey(currentMasterPw, currentKdf.salt, currentKdf.iterations);
 
       const nextSalt = generateKdfSalt();
@@ -398,26 +405,39 @@ export function AccountSettingsScreen({ navigation }: any) {
         blobMap.has(item.id) ? { ...item, encryptedBlob: blobMap.get(item.id)! } : item
       );
 
-      await AsyncStorage.setItem(
-        `vaultr_kdf_${accountUser.id}`,
-        JSON.stringify({ kdfIterations: nextIterations, kdfSalt: nextSalt })
-      ).catch(() => {});
-
+      const nextKdf = resolveKdfParams(accountUser.id, {
+        kdfIterations: nextIterations,
+        kdfSalt: nextSalt,
+      });
       const now = new Date().toISOString();
       useVaultStore.setState({
         items: updated,
         masterPassword: newMasterPw,
         cryptoKey: newDerivedKey,
+        activeUnlockKdf: nextKdf,
         lastPasswordChangedAt: now,
       });
-      await updateAccountUser({ kdfIterations: nextIterations, kdfSalt: nextSalt });
+
+      // Server commit already succeeded â€” reconcile local caches & biometrics independently so one failure cannot skip others
+      await AsyncStorage.setItem(
+        `vaultr_kdf_${accountUser.id}`,
+        JSON.stringify({ kdfIterations: nextIterations, kdfSalt: nextSalt })
+      ).catch((err) => console.warn("[AccountSettings] KDF cache update failed:", err));
 
       const { cacheVaultItems } = await import("../../services/sync");
-      await cacheVaultItems(updated, accountUser.id);
+      await cacheVaultItems(updated, accountUser.id, {
+        kdfIterations: nextIterations,
+        kdfSalt: nextSalt,
+      }).catch((err) => console.warn("[AccountSettings] Offline item cache update failed:", err));
 
-      // Update biometrics storage if enabled (F-14)
       const { updateBiometricPassword } = await import("../../services/biometrics");
-      await updateBiometricPassword(newMasterPw, now);
+      await updateBiometricPassword(newMasterPw, now).catch((err) =>
+        console.warn("[AccountSettings] Biometric password update failed:", err)
+      );
+
+      await updateAccountUser({ kdfIterations: nextIterations, kdfSalt: nextSalt }).catch((err) =>
+        console.warn("[AccountSettings] Account session KDF update failed:", err)
+      );
 
       vaultAlert.alert("Success", "Master password updated and all items re-encrypted successfully!", undefined, { illustration: "security-on_3ykb", glowColor: "rgba(52, 211, 153, 0.12)" });
       setCurrentMasterPw("");
@@ -531,7 +551,10 @@ export function AccountSettingsScreen({ navigation }: any) {
             <TextInput
               style={styles.input}
               value={displayName}
-              onChangeText={setDisplayName}
+              onChangeText={(text) => {
+                dirtyDisplayNameRef.current = true;
+                setDisplayName(text);
+              }}
               placeholder="e.g. Yashraj Jangra"
               placeholderTextColor="#525252"
               autoCapitalize="words"
@@ -627,7 +650,10 @@ export function AccountSettingsScreen({ navigation }: any) {
               <TextInput
                 style={styles.input}
                 value={firstName}
-                onChangeText={setFirstName}
+                onChangeText={(text) => {
+                  dirtyDetailsRef.current.firstName = true;
+                  setFirstName(text);
+                }}
                 placeholder="First name"
                 placeholderTextColor="#525252"
               />
@@ -637,7 +663,10 @@ export function AccountSettingsScreen({ navigation }: any) {
               <TextInput
                 style={styles.input}
                 value={lastName}
-                onChangeText={setLastName}
+                onChangeText={(text) => {
+                  dirtyDetailsRef.current.lastName = true;
+                  setLastName(text);
+                }}
                 placeholder="Last name"
                 placeholderTextColor="#525252"
               />
@@ -649,7 +678,10 @@ export function AccountSettingsScreen({ navigation }: any) {
             <TextInput
               style={styles.input}
               value={phone}
-              onChangeText={setPhone}
+              onChangeText={(text) => {
+                dirtyDetailsRef.current.phone = true;
+                setPhone(text);
+              }}
               placeholder="+1 (555) 000-0000"
               placeholderTextColor="#525252"
               keyboardType="phone-pad"

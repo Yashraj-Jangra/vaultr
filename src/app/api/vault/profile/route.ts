@@ -98,14 +98,11 @@ export async function POST(req: NextRequest) {
       kdfSalt,
     } = body;
 
-    if (
-      kdfIterations !== undefined &&
-      (!Number.isInteger(kdfIterations) || kdfIterations < 10_000 || kdfIterations > 5_000_000)
-    ) {
-      return NextResponse.json({ error: "Invalid kdfIterations" }, { status: 400 });
-    }
-    if (kdfSalt !== undefined && kdfSalt !== null && (typeof kdfSalt !== "string" || kdfSalt.length > 256)) {
-      return NextResponse.json({ error: "Invalid kdfSalt" }, { status: 400 });
+    if (kdfIterations !== undefined || kdfSalt !== undefined) {
+      return NextResponse.json(
+        { error: "KDF parameters can only be modified via atomic vault credential rotation" },
+        { status: 400 }
+      );
     }
 
     const insertValues = {
@@ -120,8 +117,6 @@ export async function POST(req: NextRequest) {
       ...(requireVerificationOnNew !== undefined && { requireVerificationOnNew }),
       ...(clipboardClearSeconds !== undefined && { clipboardClearSeconds }),
       ...(autoLockMinutes !== undefined && { autoLockMinutes }),
-      ...(kdfIterations !== undefined && { kdfIterations }),
-      ...(kdfSalt !== undefined && { kdfSalt }),
     };
 
     const setValues = {
@@ -135,8 +130,6 @@ export async function POST(req: NextRequest) {
       ...(requireVerificationOnNew !== undefined && { requireVerificationOnNew }),
       ...(clipboardClearSeconds !== undefined && { clipboardClearSeconds }),
       ...(autoLockMinutes !== undefined && { autoLockMinutes }),
-      ...(kdfIterations !== undefined && { kdfIterations }),
-      ...(kdfSalt !== undefined && { kdfSalt }),
     };
 
     const [updated] = await db

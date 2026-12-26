@@ -86,7 +86,7 @@ import { ImportPreviewModal } from "@/components/vault/ImportPreviewModal";
 
 export default function DataSettingsPage() {
   const { user } = useAuth();
-  const { items, kdfParams, encryptData, decryptItem, batchAction, fetchItems } = useVault();
+  const { items, ensureKdfParams, encryptData, decryptItem, batchAction, fetchItems } = useVault();
 
   // Export state
   const [exporting, setExporting] = useState(false);
@@ -589,8 +589,9 @@ export default function DataSettingsPage() {
     setDeleteMsg({ text: "", ok: true });
     try {
       if (items.length > 0) {
+        const currentKdf = await ensureKdfParams();
         try {
-          const derived = await deriveKey(masterPasswordInput, kdfParams.salt, kdfParams.iterations);
+          const derived = await deriveKey(masterPasswordInput, currentKdf.salt, currentKdf.iterations);
           await decrypt(derived, items[0].encryptedBlob);
         } catch {
           setDeleteMsg({ text: "Incorrect Master Password.", ok: false });

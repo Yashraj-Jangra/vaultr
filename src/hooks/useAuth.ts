@@ -124,13 +124,93 @@ export interface AppUser {
 
 // ─── Hook ─────────────────────────────────────────────────────────────────────
 
+const PENDING_PROFILE_KEY = "vaultr_pending_profile";
+
+interface PendingProfileSync {
+  email: string;
+  firstName?: string;
+  displayName?: string;
+}
+
+let pendingProfileSyncInFlight: Promise<void> | null = null;
+
+function writePendingProfile(payload: PendingProfileSync): void {
+  if (typeof window === "undefined") return;
+  try {
+    localStorage.setItem(PENDING_PROFILE_KEY, JSON.stringify(payload));
+  } catch { /* ignore storage errors */ }
+}
+
+function readPendingProfile(): PendingProfileSync | null {
+  if (typeof window === "undefined") return null;
+  try {
+    const raw = localStorage.getItem(PENDING_PROFILE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<PendingProfileSync>;
+    if (!parsed || typeof parsed.email !== "string") return null;
+    return {
+      email: parsed.email.toLowerCase(),
+      ...(typeof parsed.firstName === "string" && parsed.firstName ? { firstName: parsed.firstName } : {}),
+      ...(typeof parsed.displayName === "string" && parsed.displayName ? { displayName: parsed.displayName } : {}),
+    };
+  } catch {
+    return null;
+  }
+}
+
+function clearPendingProfile(): void {
+  if (typeof window === "undefined") return;
+  try {
+    localStorage.removeItem(PENDING_PROFILE_KEY);
+  } catch { /* ignore */ }
+}
+
+async function syncPendingProfileForEmail(email: string): Promise<void> {
+  if (pendingProfileSyncInFlight) return pendingProfileSyncInFlight;
+  const run = (async () => {
+    const pending = readPendingProfile();
+    if (!pending || pending.email !== email.trim().toLowerCase()) return;
+    if (!pending.firstName && !pending.displayName) {
+      clearPendingProfile();
+      return;
+    }
+
+    try {
+      const res = await fetch("/api/vault/profile", {
+        method: "POST",
+        credentials: "include",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          ...(pending.firstName ? { firstName: pending.firstName } : {}),
+          ...(pending.displayName ? { displayName: pending.displayName } : {}),
+        }),
+      });
+      if (res.ok || res.status === 400) {
+        clearPendingProfile();
+      }
+    } catch {
+      // Keep pending payload so it retries once authenticated session/network recovers
+    }
+  })().finally(() => {
+    pendingProfileSyncInFlight = null;
+  });
+  pendingProfileSyncInFlight = run;
+  return run;
+}
+
 // Watch auth even on routes where the vault provider is unmounted.
 export function VaultAuthObserver() {
   const { data: session, isPending } = authClient.useSession();
   const uid = session?.user?.id ?? null;
+  const email = session?.user?.email ?? null;
   useLayoutEffect(() => {
     if (!isPending) observeVaultAuthUser(uid);
   }, [uid, isPending]);
+  useEffect(() => {
+    if (!isPending && uid && email) {
+      void syncPendingProfileForEmail(email);
+    }
+  }, [isPending, uid, email]);
   return null;
 }
 
@@ -250,6 +330,7 @@ export const useAuth = () => {
       setIsAuthenticating(true);
       setError(null);
       try {
+        const cleanEmail = email.trim().toLowerCase();
         const cleanFirst = firstName?.trim() || "";
         const cleanUser = username?.trim() || "";
         const displayName = cleanUser || cleanFirst || "";
@@ -262,19 +343,15 @@ export const useAuth = () => {
         if (result.error) {
           setError(friendly(result.error));
         } else if (cleanFirst || cleanUser) {
-          // Persist firstName & displayName to userProfiles when session becomes active
-          try {
-            await fetch("/api/vault/profile", {
-              method: "POST",
-              credentials: "include",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({
-                ...(cleanFirst ? { firstName: cleanFirst } : {}),
-                ...(displayName ? { displayName } : {}),
-              }),
-            });
-          } catch {
-            // Ignored if email verification is required before an active session exists
+          writePendingProfile({
+            email: cleanEmail,
+            ...(cleanFirst ? { firstName: cleanFirst } : {}),
+            ...(displayName ? { displayName } : {}),
+          });
+          // Sync now if verification isn't pending; otherwise VaultAuthObserver retries after verified sign-in
+          const hasImmediateToken = Boolean((result.data as { token?: string | null } | null)?.token);
+          if (hasImmediateToken) {
+            await syncPendingProfileForEmail(cleanEmail);
           }
         }
       } catch (err) {

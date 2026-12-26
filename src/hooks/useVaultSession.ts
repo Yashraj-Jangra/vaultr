@@ -20,11 +20,42 @@ const IDB_VERSION = 1;
 interface StoredSessionMeta {
   sessionId: string;
   unlockedAt: number;
+  kdfIterations?: number | null;
+  kdfSalt?: string | null;
 }
 
 export interface VaultSession {
   cryptoKey: CryptoKey;
   unlockedAt: number;
+  kdfIterations?: number | null;
+  kdfSalt?: string | null;
+}
+
+export interface SaveVaultSessionOptions {
+  signal?: AbortSignal;
+  kdfIterations?: number | null;
+  kdfSalt?: string | null;
+}
+
+// Monotonic per-user epoch so pending saves cannot recreate a locked/superseded session
+const sessionSaveEpochs = new Map<string, number>();
+
+function bumpSessionEpoch(uid: string): number {
+  const next = (sessionSaveEpochs.get(uid) ?? 0) + 1;
+  sessionSaveEpochs.set(uid, next);
+  return next;
+}
+
+function readStoredSessionMeta(uid: string): Partial<StoredSessionMeta> | null {
+  if (typeof window === "undefined") return null;
+  try {
+    const raw = sessionStorage.getItem(sessionKey(uid));
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<StoredSessionMeta>;
+    return parsed && typeof parsed === "object" ? parsed : null;
+  } catch {
+    return null;
+  }
 }
 
 function sessionKey(uid: string): string {
@@ -99,6 +130,28 @@ async function idbGetKey(storageKey: string): Promise<CryptoKey | null> {
   });
 }
 
+async function idbDeleteKey(storageKey: string): Promise<void> {
+  const db = await openSessionDb();
+  if (!db) return;
+  await new Promise<void>((resolve) => {
+    try {
+      const tx = db.transaction(IDB_STORE, "readwrite");
+      tx.objectStore(IDB_STORE).delete(storageKey);
+      tx.oncomplete = () => {
+        db.close();
+        resolve();
+      };
+      tx.onerror = () => {
+        db.close();
+        resolve();
+      };
+    } catch {
+      db.close();
+      resolve();
+    }
+  });
+}
+
 async function idbDeleteKeysForUser(uid: string): Promise<void> {
   const db = await openSessionDb();
   if (!db) return;
@@ -133,20 +186,45 @@ async function idbDeleteKeysForUser(uid: string): Promise<void> {
 }
 
 /** Persist the non-extractable unlock CryptoKey for the current browser tab session. */
-export async function saveVaultSession(uid: string, cryptoKey: CryptoKey): Promise<void> {
+export async function saveVaultSession(
+  uid: string,
+  cryptoKey: CryptoKey,
+  options?: SaveVaultSessionOptions
+): Promise<void> {
   if (typeof window === "undefined") return;
-  const sessionId = generateSecureId();
+  if (options?.signal?.aborted) return;
 
-  await idbDeleteKeysForUser(uid);
-  const saved = await idbPutKey(idbKey(uid, sessionId), cryptoKey);
+  const epoch = bumpSessionEpoch(uid);
+  const previousMeta = readStoredSessionMeta(uid);
+  const sessionId = generateSecureId();
+  const storageKey = idbKey(uid, sessionId);
+
+  if (typeof previousMeta?.sessionId === "string" && previousMeta.sessionId) {
+    await idbDeleteKey(idbKey(uid, previousMeta.sessionId));
+  }
+
+  if (options?.signal?.aborted || sessionSaveEpochs.get(uid) !== epoch) {
+    return;
+  }
+
+  const saved = await idbPutKey(storageKey, cryptoKey);
   if (!saved) {
-    sessionStorage.removeItem(sessionKey(uid));
+    if (sessionSaveEpochs.get(uid) === epoch) {
+      try { sessionStorage.removeItem(sessionKey(uid)); } catch { /* ignore */ }
+    }
+    return;
+  }
+
+  if (options?.signal?.aborted || sessionSaveEpochs.get(uid) !== epoch) {
+    await idbDeleteKey(storageKey);
     return;
   }
 
   const meta: StoredSessionMeta = {
     sessionId,
     unlockedAt: Date.now(),
+    ...(options?.kdfIterations !== undefined ? { kdfIterations: options.kdfIterations } : {}),
+    ...(options?.kdfSalt !== undefined ? { kdfSalt: options.kdfSalt } : {}),
   };
   sessionStorage.setItem(sessionKey(uid), JSON.stringify(meta));
 }
@@ -160,14 +238,17 @@ export async function loadVaultSession(
   try {
     const raw = sessionStorage.getItem(sessionKey(uid));
     if (!raw) {
-      void idbDeleteKeysForUser(uid);
+      // Do not wipe IndexedDB records here: other open tabs may still hold active keys for this user.
       return null;
     }
 
     const meta = JSON.parse(raw) as Partial<StoredSessionMeta> & { masterPassword?: unknown };
     if (!meta || typeof meta.sessionId !== "string" || typeof meta.unlockedAt !== "number") {
-      // Purge any legacy plaintext session object immediately
-      await clearVaultSession(uid);
+      // Purge only this tab's invalid session metadata and its referenced record
+      sessionStorage.removeItem(sessionKey(uid));
+      if (meta && typeof meta.sessionId === "string" && meta.sessionId) {
+        await idbDeleteKey(idbKey(uid, meta.sessionId));
+      }
       return null;
     }
 
@@ -187,7 +268,12 @@ export async function loadVaultSession(
       return null;
     }
 
-    return { cryptoKey: key, unlockedAt: meta.unlockedAt };
+    return {
+      cryptoKey: key,
+      unlockedAt: meta.unlockedAt,
+      ...(meta.kdfIterations !== undefined ? { kdfIterations: meta.kdfIterations } : {}),
+      ...(meta.kdfSalt !== undefined ? { kdfSalt: meta.kdfSalt } : {}),
+    };
   } catch {
     return null;
   }
@@ -206,6 +292,7 @@ export function refreshVaultSession(uid: string, force = false): void {
     const meta = JSON.parse(raw) as Partial<StoredSessionMeta>;
     if (!meta || typeof meta.sessionId !== "string") return;
     const updated: StoredSessionMeta = {
+      ...meta,
       sessionId: meta.sessionId,
       unlockedAt: now,
     };
@@ -216,15 +303,19 @@ export function refreshVaultSession(uid: string, force = false): void {
   }
 }
 
-/** Remove the session token and wipe all stored CryptoKeys for this user immediately. */
+/** Remove the current tab's session token and wipe only its stored CryptoKey immediately. */
 export async function clearVaultSession(uid: string): Promise<void> {
   if (typeof window === "undefined") return;
+  bumpSessionEpoch(uid);
+  const previousMeta = readStoredSessionMeta(uid);
   try {
     sessionStorage.removeItem(sessionKey(uid));
   } catch {
     // ignore
   }
-  await idbDeleteKeysForUser(uid);
+  if (typeof previousMeta?.sessionId === "string" && previousMeta.sessionId) {
+    await idbDeleteKey(idbKey(uid, previousMeta.sessionId));
+  }
 }
 
 // Async vault work retains its original signal so it cannot restore
@@ -236,6 +327,7 @@ export function getVaultAuthSignal(uid: string): AbortSignal | undefined {
 }
 
 export function endVaultAuthSession(uid: string): () => void {
+  bumpSessionEpoch(uid);
   const scope = activeVaultAuth?.uid === uid ? activeVaultAuth : null;
   scope?.controller.abort();
   try {

@@ -74,12 +74,21 @@ export async function issueBetterAuthTwoFactorCookie(userId: string): Promise<st
   const maxAge = 600;
   const twoFactorCookie = ctx.createAuthCookie("two_factor", { maxAge });
   const identifier = `2fa-${randomBytes(16).toString("hex")}`;
+  const expiresAt = new Date(Date.now() + maxAge * 1000);
 
-  await ctx.internalAdapter.createVerificationValue({
-    value: userId,
-    identifier,
-    expiresAt: new Date(Date.now() + maxAge * 1000),
-  });
+  await Promise.all([
+    ctx.internalAdapter.createVerificationValue({
+      value: userId,
+      identifier,
+      expiresAt,
+    }),
+    // Initialize companion attempt counter required by Better Auth two-factor verification
+    ctx.internalAdapter.createVerificationValue({
+      value: "0",
+      identifier: `2fa-attempts-${identifier}`,
+      expiresAt,
+    }),
+  ]);
 
   const sig = createHmac("sha256", ctx.secret).update(identifier).digest("base64");
   const signedVal = encodeURIComponent(`${identifier}.${sig}`);

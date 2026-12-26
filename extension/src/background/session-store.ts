@@ -107,55 +107,78 @@ async function clearAllExtKeys(): Promise<void> {
   });
 }
 
+// Serialize session store mutations/cleanups so orphan key sweeps cannot race with saves
+let sessionOpChain: Promise<unknown> = Promise.resolve();
+
+function runSessionOp<T>(fn: () => Promise<T>): Promise<T> {
+  const next = sessionOpChain.then(fn, fn);
+  sessionOpChain = next.catch(() => {});
+  return next;
+}
+
 export async function saveExtensionSessionKey(
   meta: Omit<ExtensionSessionMeta, "sessionToken" | "unlockedAt">,
   cryptoKey: CryptoKey
 ): Promise<void> {
-  const sessionToken = generateSecureId();
+  return runSessionOp(async () => {
+    const sessionToken = generateSecureId();
 
-  await clearAllExtKeys();
-  const stored = await putExtKey(`${meta.userId}:${sessionToken}`, cryptoKey);
-  await chrome.storage.session.remove([LEGACY_PASSWORD_KEY]);
+    await clearAllExtKeys();
+    const stored = await putExtKey(`${meta.userId}:${sessionToken}`, cryptoKey);
+    await chrome.storage.session.remove([LEGACY_PASSWORD_KEY]);
 
-  if (!stored) {
-    await chrome.storage.session.remove([SESSION_META_KEY]);
-    return;
-  }
+    if (!stored) {
+      await clearAllExtKeys();
+      await chrome.storage.session.remove([SESSION_META_KEY]);
+      return;
+    }
 
-  const fullMeta: ExtensionSessionMeta = {
-    ...meta,
-    sessionToken,
-    unlockedAt: Date.now(),
-  };
-  await chrome.storage.session.set({ [SESSION_META_KEY]: fullMeta });
+    const fullMeta: ExtensionSessionMeta = {
+      ...meta,
+      sessionToken,
+      unlockedAt: Date.now(),
+    };
+    await chrome.storage.session.set({ [SESSION_META_KEY]: fullMeta });
+  });
 }
 
 export async function loadExtensionSessionKey(): Promise<{
   meta: ExtensionSessionMeta;
   cryptoKey: CryptoKey;
 } | null> {
-  try {
-    const raw = await chrome.storage.session.get([SESSION_META_KEY, LEGACY_PASSWORD_KEY]);
-    if (raw[LEGACY_PASSWORD_KEY]) {
-      await chrome.storage.session.remove([LEGACY_PASSWORD_KEY]);
-    }
-    const meta = raw[SESSION_META_KEY] as ExtensionSessionMeta | undefined;
-    if (!meta || !meta.sessionToken || !meta.userId) return null;
+  return runSessionOp(async () => {
+    try {
+      const raw = await chrome.storage.session.get([SESSION_META_KEY, LEGACY_PASSWORD_KEY]);
+      if (raw[LEGACY_PASSWORD_KEY]) {
+        await chrome.storage.session.remove([LEGACY_PASSWORD_KEY]);
+      }
+      const meta = raw[SESSION_META_KEY] as ExtensionSessionMeta | undefined;
+      if (!meta || !meta.sessionToken || !meta.userId) {
+        await clearAllExtKeys();
+        await chrome.storage.session.remove([SESSION_META_KEY]);
+        return null;
+      }
 
-    const cryptoKey = await getExtKey(`${meta.userId}:${meta.sessionToken}`);
-    if (!cryptoKey) {
-      await chrome.storage.session.remove([SESSION_META_KEY]);
+      const cryptoKey = await getExtKey(`${meta.userId}:${meta.sessionToken}`);
+      if (!cryptoKey) {
+        await clearAllExtKeys();
+        await chrome.storage.session.remove([SESSION_META_KEY]);
+        return null;
+      }
+      return { meta, cryptoKey };
+    } catch {
+      await clearAllExtKeys();
+      try { await chrome.storage.session.remove([SESSION_META_KEY]); } catch {}
       return null;
     }
-    return { meta, cryptoKey };
-  } catch {
-    return null;
-  }
+  });
 }
 
 export async function clearExtensionSessionKey(): Promise<void> {
-  try {
-    await chrome.storage.session.remove([SESSION_META_KEY, LEGACY_PASSWORD_KEY]);
-  } catch {}
-  await clearAllExtKeys();
+  return runSessionOp(async () => {
+    try {
+      await chrome.storage.session.remove([SESSION_META_KEY, LEGACY_PASSWORD_KEY]);
+    } catch {}
+    await clearAllExtKeys();
+  });
 }

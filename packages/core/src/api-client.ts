@@ -5,6 +5,7 @@
 
 import { VaultItem, NewVaultItemPayload, BatchAction } from "./types";
 import { stripTrailingChar } from "./string-utils";
+import { generateSecureId } from "./crypto";
 
 export interface ApiClientOptions {
   baseUrl: string;
@@ -207,7 +208,8 @@ export class VaultrApiClient {
   async reencryptAttachment(
     attachmentId: string,
     payload: FormData | { bytes: Uint8Array; encryptedName: string; mimeType?: string },
-    stage = false
+    stage = false,
+    rotationId?: string
   ): Promise<{ attachment?: any; stageToken?: string; s3Key?: string }> {
     const headers = await this.buildAuthHeaders();
     let body: BodyInit;
@@ -220,7 +222,10 @@ export class VaultrApiClient {
       headers.set("x-mime-type", bin.mimeType || "application/octet-stream");
       body = bin.bytes as unknown as BodyInit;
     }
-    const qs = stage ? "?stage=1" : "";
+    const params = new URLSearchParams();
+    if (stage) params.set("stage", "1");
+    if (rotationId) params.set("rotationId", rotationId);
+    const qs = params.toString() ? `?${params.toString()}` : "";
     const response = await this.fetchImpl(
       `${this.baseUrl}/api/vault/attachments/${encodeURIComponent(attachmentId)}/reencrypt${qs}`,
       {
@@ -242,44 +247,59 @@ export class VaultrApiClient {
     return this.reencryptVault({ items });
   }
 
-  /** Finalize staged vault items + staged attachments + optional KDF rotation */
+  /** Finalize staged vault items + staged attachments + optional KDF rotation in one atomic server commit */
   async reencryptVault(payload: {
+    rotationId?: string;
     items: Array<{ id: string; encryptedBlob: string }>;
     stagedAttachmentTokens?: string[];
     kdfIterations?: number;
     kdfSalt?: string | null;
   }): Promise<{ success: boolean; count: number; attachmentsUpdated?: number }> {
     const CHUNK_SIZE = 250;
-    const { items, stagedAttachmentTokens, kdfIterations, kdfSalt } = payload;
-    if (items.length === 0) {
+    const { items, stagedAttachmentTokens, kdfIterations, kdfSalt, rotationId } = payload;
+
+    // Single-request fast path when item count fits cleanly in one batch
+    if (items.length <= CHUNK_SIZE) {
       return this.request<{ success: boolean; count: number; attachmentsUpdated?: number }>("/api/vault/items/reencrypt", {
         method: "POST",
         body: JSON.stringify({
-          items: [],
+          action: "commit",
+          ...(rotationId ? { rotationId } : {}),
+          items,
           stagedAttachmentTokens,
           kdfIterations,
           kdfSalt,
         }),
       });
     }
-    let totalCount = 0;
-    let attachmentsUpdated = 0;
+
+    // Large vaults stage item chunks server-side first so live ciphertext only updates on atomic commit
+    const effectiveRotationId = rotationId || generateSecureId();
     for (let i = 0; i < items.length; i += CHUNK_SIZE) {
       const batch = items.slice(i, i + CHUNK_SIZE);
-      const isLast = i + CHUNK_SIZE >= items.length;
-      const res = await this.request<{ success: boolean; count: number; attachmentsUpdated?: number }>("/api/vault/items/reencrypt", {
+      const batchIndex = Math.floor(i / CHUNK_SIZE);
+      await this.request<{ success: boolean; staged: number }>("/api/vault/items/reencrypt", {
         method: "POST",
         body: JSON.stringify({
+          action: "stage_items",
+          rotationId: effectiveRotationId,
+          batchIndex,
           items: batch,
-          ...(isLast && stagedAttachmentTokens ? { stagedAttachmentTokens } : {}),
-          ...(isLast && kdfIterations !== undefined ? { kdfIterations } : {}),
-          ...(isLast && kdfSalt !== undefined ? { kdfSalt } : {}),
         }),
       });
-      totalCount += res.count ?? batch.length;
-      attachmentsUpdated += res.attachmentsUpdated ?? 0;
     }
-    return { success: true, count: totalCount, attachmentsUpdated };
+
+    return this.request<{ success: boolean; count: number; attachmentsUpdated?: number }>("/api/vault/items/reencrypt", {
+      method: "POST",
+      body: JSON.stringify({
+        action: "commit",
+        rotationId: effectiveRotationId,
+        items: [],
+        stagedAttachmentTokens,
+        kdfIterations,
+        kdfSalt,
+      }),
+    });
   }
 
   /** List attachments for a vault entry (GET /api/vault/attachments?vaultItemId=...) */

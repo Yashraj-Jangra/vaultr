@@ -259,29 +259,38 @@ export async function decryptBackupEnvelope(
 ): Promise<string> {
   const dec = new TextDecoder();
   const magicV2 = dec.decode(envelope.subarray(0, BACKUP_MAGIC_V2.length));
+  const magicV1 = dec.decode(envelope.subarray(0, BACKUP_MAGIC_V1.length));
+
   if (magicV2 === BACKUP_MAGIC_V2) {
     const headerLen = BACKUP_MAGIC_V2.length + 1 + 4 + 16;
-    if (envelope.length < headerLen + 13) {
-      throw new Error("Invalid encrypted backup header");
-    }
     const version = envelope[BACKUP_MAGIC_V2.length];
-    if (version !== 2) {
-      throw new Error(`Unsupported backup envelope version: ${version}`);
+    if (envelope.length >= headerLen + 13 && version === 2) {
+      const view = new DataView(envelope.buffer, envelope.byteOffset, envelope.byteLength);
+      const iterations = view.getUint32(BACKUP_MAGIC_V2.length + 1, false);
+      if (iterations >= BACKUP_MIN_ITERATIONS && iterations <= BACKUP_MAX_ITERATIONS) {
+        const saltStart = BACKUP_MAGIC_V2.length + 1 + 4;
+        const salt = envelope.subarray(saltStart, saltStart + 16);
+        const ivAndCipher = envelope.subarray(saltStart + 16);
+        try {
+          const key = await deriveBackupAesKey(passphrase, salt, iterations);
+          const plainBytes = await decryptBinary(key, ivAndCipher);
+          return dec.decode(plainBytes);
+        } catch (v2Err) {
+          // Only fall through to v1 if the payload could also be a legacy envelope whose random salt started with "2\x02..."
+          if (magicV1 !== BACKUP_MAGIC_V1) {
+            throw v2Err;
+          }
+        }
+      }
+    } else if (magicV1 !== BACKUP_MAGIC_V1) {
+      throw new Error(
+        envelope.length < headerLen + 13
+          ? "Invalid encrypted backup header"
+          : `Unsupported backup envelope version: ${version}`
+      );
     }
-    const view = new DataView(envelope.buffer, envelope.byteOffset, envelope.byteLength);
-    const iterations = view.getUint32(BACKUP_MAGIC_V2.length + 1, false);
-    if (iterations < BACKUP_MIN_ITERATIONS || iterations > BACKUP_MAX_ITERATIONS) {
-      throw new Error("Invalid backup KDF iteration count");
-    }
-    const saltStart = BACKUP_MAGIC_V2.length + 1 + 4;
-    const salt = envelope.subarray(saltStart, saltStart + 16);
-    const ivAndCipher = envelope.subarray(saltStart + 16);
-    const key = await deriveBackupAesKey(passphrase, salt, iterations);
-    const plainBytes = await decryptBinary(key, ivAndCipher);
-    return dec.decode(plainBytes);
   }
 
-  const magicV1 = dec.decode(envelope.subarray(0, BACKUP_MAGIC_V1.length));
   if (magicV1 === BACKUP_MAGIC_V1) {
     const headerLen = BACKUP_MAGIC_V1.length + 16;
     if (envelope.length < headerLen + 13) {

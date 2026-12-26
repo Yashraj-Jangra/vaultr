@@ -1,9 +1,12 @@
 import { createHmac, randomBytes, timingSafeEqual } from "crypto";
 
 export interface StagedAttachmentClaim {
+  stageId: string;
+  rotationId: string;
   attachmentId: string;
   userId: string;
   s3Key: string;
+  expectedOldS3Key: string;
   encryptedName: string;
   mimeType: string;
   sizeBytes: number;
@@ -58,9 +61,15 @@ export function verifyStagedAttachmentToken(
     if (
       !claim ||
       claim.userId !== expectedUserId ||
+      typeof claim.stageId !== "string" ||
+      !claim.stageId ||
+      typeof claim.rotationId !== "string" ||
+      !claim.rotationId ||
       typeof claim.attachmentId !== "string" ||
       typeof claim.s3Key !== "string" ||
       !claim.s3Key.startsWith(`${expectedUserId}/`) ||
+      typeof claim.expectedOldS3Key !== "string" ||
+      !claim.expectedOldS3Key ||
       typeof claim.encryptedName !== "string" ||
       typeof claim.mimeType !== "string" ||
       typeof claim.sizeBytes !== "number" ||

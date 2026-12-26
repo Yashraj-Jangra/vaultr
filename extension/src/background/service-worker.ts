@@ -135,26 +135,26 @@ chrome.storage.local.get(["vaultr_server_url", "autolock_minutes", "vaultr_defau
     // We clear passwordSavingEnabled so Windows Hello passkeys are never blocked.
     if (chrome.privacy?.services?.passwordSavingEnabled) {
       try {
-        chrome.privacy.services.passwordSavingEnabled.clear({}, () => {});
-      } catch {}
+        chrome.privacy.services.passwordSavingEnabled.clear({}, () => { });
+      } catch { }
     }
   }
 
   if (result.vaultr_default_manager) {
     if (!isMicrosoftEdge() && chrome.privacy?.services?.passwordSavingEnabled) {
       try {
-        chrome.privacy.services.passwordSavingEnabled.set({ value: false }, () => {});
-      } catch {}
+        chrome.privacy.services.passwordSavingEnabled.set({ value: false }, () => { });
+      } catch { }
     }
     if (chrome.privacy?.services?.autofillAddressEnabled) {
       try {
-        chrome.privacy.services.autofillAddressEnabled.set({ value: false }, () => {});
-      } catch {}
+        chrome.privacy.services.autofillAddressEnabled.set({ value: false }, () => { });
+      } catch { }
     }
     if (chrome.privacy?.services?.autofillCreditCardEnabled) {
       try {
-        chrome.privacy.services.autofillCreditCardEnabled.set({ value: false }, () => {});
-      } catch {}
+        chrome.privacy.services.autofillCreditCardEnabled.set({ value: false }, () => { });
+      } catch { }
     }
   }
 });
@@ -196,18 +196,18 @@ function lockVault() {
   chrome.alarms.clear("vaultr_autolock");
   clearAllBadges();
   try {
-    chrome.runtime.sendMessage({ type: "VAULT_LOCKED" }).catch(() => {});
-  } catch {}
+    chrome.runtime.sendMessage({ type: "VAULT_LOCKED" }).catch(() => { });
+  } catch { }
   try {
     chrome.tabs.query({}, (tabs) => {
       if (chrome.runtime.lastError || !tabs) return;
       for (const tab of tabs) {
         if (tab.id) {
-          chrome.tabs.sendMessage(tab.id, { type: "VAULT_LOCKED" }).catch(() => {});
+          chrome.tabs.sendMessage(tab.id, { type: "VAULT_LOCKED" }).catch(() => { });
         }
       }
     });
-  } catch {}
+  } catch { }
 }
 
 async function getApiClient(): Promise<VaultrApiClient> {
@@ -244,9 +244,11 @@ async function tryRestoreSession(): Promise<boolean> {
     }
 
     const api = await getApiClient();
+    const restoredKdf = resolveKdfParams(restored.meta.userId, restored.meta);
     let userId = "";
-    let kdfIterations = restored.meta.kdfIterations ?? VAULTR_KDF_ITERATIONS_V1;
-    let kdfSalt = restored.meta.kdfSalt ?? null;
+    let kdfIterations = restoredKdf.iterations;
+    let kdfSalt = restoredKdf.salt;
+    let serverKdfMatches = false;
     let isSessionExplicitlyRevoked = false;
 
     const cleanUrl = state.serverUrl.replace(/\/+$/, "");
@@ -256,8 +258,13 @@ async function tryRestoreSession(): Promise<boolean> {
         const data = await meRes.json();
         state.accountInfo = { email: data.email, name: data.name, image: data.image };
         userId = data.id;
-        if (typeof data.kdfIterations === "number") kdfIterations = data.kdfIterations;
-        if (data.kdfSalt !== undefined) kdfSalt = data.kdfSalt;
+        if (userId) {
+          const serverKdf = resolveKdfParams(userId, data);
+          kdfIterations = serverKdf.iterations;
+          kdfSalt = serverKdf.salt;
+          serverKdfMatches =
+            serverKdf.iterations === restoredKdf.iterations && serverKdf.salt === restoredKdf.salt;
+        }
       } else if (meRes.status === 401 || meRes.status === 403) {
         isSessionExplicitlyRevoked = true;
       }
@@ -265,7 +272,7 @@ async function tryRestoreSession(): Promise<boolean> {
       // Network failure, offline, or transient error - do not treat as explicit session revocation
     }
 
-    if (!userId || userId !== restored.meta.userId) {
+    if (!userId || userId !== restored.meta.userId || !serverKdfMatches) {
       lockVault();
       // Only wipe persistent PIN credentials if the server explicitly confirmed the session was revoked
       if (isSessionExplicitlyRevoked && typeof chrome !== "undefined" && chrome.storage?.local) {
@@ -273,7 +280,7 @@ async function tryRestoreSession(): Promise<boolean> {
           "vaultr_pin_blob",
           "vaultr_pin_enabled",
           "vaultr_pin_failed_attempts",
-        ]).catch(() => {});
+        ]).catch(() => { });
       }
       return false;
     }
@@ -348,7 +355,7 @@ async function decryptAllItems(): Promise<void> {
           const parsed = JSON.parse(raw);
           state.decryptedItemsCache[item.id] = parsed;
           item.unencryptedPayload = parsed;
-        } catch {}
+        } catch { }
       })
     );
   } catch (err) {
@@ -374,7 +381,7 @@ async function getLoginsForDomain(domain?: string): Promise<MatchedLogin[]> {
     if (storageRes?.vaultr_subdomain_matching !== undefined) {
       allowSubdomains = storageRes.vaultr_subdomain_matching !== false;
     }
-  } catch {}
+  } catch { }
 
   const key = state.cryptoKey;
   const matches: MatchedLogin[] = [];
@@ -468,7 +475,7 @@ async function getMatchingLoginsCount(url: string): Promise<number> {
     if (storageRes?.vaultr_subdomain_matching !== undefined) {
       allowSubdomains = storageRes.vaultr_subdomain_matching !== false;
     }
-  } catch {}
+  } catch { }
 
   let key: any = null;
   let matchCount = 0;
@@ -560,11 +567,11 @@ function clearAllBadges() {
         if (tab.id) {
           try {
             chrome.action.setBadgeText({ tabId: tab.id, text: "" });
-          } catch {}
+          } catch { }
         }
       }
     });
-  } catch {}
+  } catch { }
 }
 
 // ─── Pop-out Standalone Window Manager ───────────────────────────────────────
@@ -606,7 +613,7 @@ function resolvePendingPasskey(requestId: string, result: Record<string, any>): 
   pendingPasskeyRequests.delete(requestId);
   clearTimeout(pending.timeoutTimer);
   if (pending.popupWindowId !== undefined) {
-    chrome.windows.remove(pending.popupWindowId).catch(() => {});
+    chrome.windows.remove(pending.popupWindowId).catch(() => { });
   }
   pending.finish(result);
 }
@@ -675,7 +682,7 @@ async function openPopoutWindow(originTabId?: number): Promise<void> {
     if (currentWin?.top !== undefined && currentWin?.height !== undefined) {
       top = Math.round(currentWin.top + (currentWin.height - height) / 2);
     }
-  } catch {}
+  } catch { }
 
   const tabQuery = originTabId ? `&tabId=${originTabId}` : "";
   const win = await chrome.windows.create({
@@ -855,7 +862,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
               if (raw) {
                 try {
                   state.decryptedItemsCache[testItem.id] = JSON.parse(raw);
-                } catch {}
+                } catch { }
               } else {
                 sendResponse({ error: "Wrong master password." });
                 return;
@@ -898,11 +905,11 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
               if (chrome.runtime.lastError || !tabs) return;
               for (const tab of tabs) {
                 if (tab.id) {
-                  chrome.tabs.sendMessage(tab.id, { type: "VAULT_UNLOCKED" }).catch(() => {});
+                  chrome.tabs.sendMessage(tab.id, { type: "VAULT_UNLOCKED" }).catch(() => { });
                 }
               }
             });
-          } catch {}
+          } catch { }
 
           sendResponse({
             success: true,
@@ -1095,7 +1102,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             if (chrome.privacy?.services?.passwordSavingEnabled) {
               chrome.privacy.services.passwordSavingEnabled.get({}, (details) => {
                 if (details?.levelOfControl === "controlled_by_this_extension" && details?.value === false) {
-                  try { chrome.privacy.services.passwordSavingEnabled.clear({}, () => {}); } catch {}
+                  try { chrome.privacy.services.passwordSavingEnabled.clear({}, () => { }); } catch { }
                 }
               });
             }
@@ -1138,24 +1145,24 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             // Always ensure passwordSavingEnabled is cleared, and safely manage autofill address/card.
             if (chrome.privacy?.services?.passwordSavingEnabled) {
               try {
-                chrome.privacy.services.passwordSavingEnabled.clear({}, () => {});
-              } catch {}
+                chrome.privacy.services.passwordSavingEnabled.clear({}, () => { });
+              } catch { }
             }
             if (enableOverride) {
               if (chrome.privacy?.services?.autofillAddressEnabled) {
-                try { chrome.privacy.services.autofillAddressEnabled.set({ value: false }, () => {}); } catch {}
+                try { chrome.privacy.services.autofillAddressEnabled.set({ value: false }, () => { }); } catch { }
               }
               if (chrome.privacy?.services?.autofillCreditCardEnabled) {
-                try { chrome.privacy.services.autofillCreditCardEnabled.set({ value: false }, () => {}); } catch {}
+                try { chrome.privacy.services.autofillCreditCardEnabled.set({ value: false }, () => { }); } catch { }
               }
               await chrome.storage.local.set({ vaultr_default_manager: true });
               sendResponse({ success: true, isControlled: true, isEdge: true });
             } else {
               if (chrome.privacy?.services?.autofillAddressEnabled) {
-                try { chrome.privacy.services.autofillAddressEnabled.clear({}, () => {}); } catch {}
+                try { chrome.privacy.services.autofillAddressEnabled.clear({}, () => { }); } catch { }
               }
               if (chrome.privacy?.services?.autofillCreditCardEnabled) {
-                try { chrome.privacy.services.autofillCreditCardEnabled.clear({}, () => {}); } catch {}
+                try { chrome.privacy.services.autofillCreditCardEnabled.clear({}, () => { }); } catch { }
               }
               await chrome.storage.local.set({ vaultr_default_manager: false });
               sendResponse({ success: true, isControlled: false, isEdge: true });
@@ -1172,13 +1179,13 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             chrome.privacy.services.passwordSavingEnabled.set({ value: false }, async () => {
               if (chrome.privacy?.services?.autofillAddressEnabled) {
                 try {
-                  chrome.privacy.services.autofillAddressEnabled.set({ value: false }, () => {});
-                } catch {}
+                  chrome.privacy.services.autofillAddressEnabled.set({ value: false }, () => { });
+                } catch { }
               }
               if (chrome.privacy?.services?.autofillCreditCardEnabled) {
                 try {
-                  chrome.privacy.services.autofillCreditCardEnabled.set({ value: false }, () => {});
-                } catch {}
+                  chrome.privacy.services.autofillCreditCardEnabled.set({ value: false }, () => { });
+                } catch { }
               }
               await chrome.storage.local.set({ vaultr_default_manager: true });
               sendResponse({ success: true, isControlled: true, isEdge: false });
@@ -1187,13 +1194,13 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             chrome.privacy.services.passwordSavingEnabled.clear({}, async () => {
               if (chrome.privacy?.services?.autofillAddressEnabled) {
                 try {
-                  chrome.privacy.services.autofillAddressEnabled.clear({}, () => {});
-                } catch {}
+                  chrome.privacy.services.autofillAddressEnabled.clear({}, () => { });
+                } catch { }
               }
               if (chrome.privacy?.services?.autofillCreditCardEnabled) {
                 try {
-                  chrome.privacy.services.autofillCreditCardEnabled.clear({}, () => {});
-                } catch {}
+                  chrome.privacy.services.autofillCreditCardEnabled.clear({}, () => { });
+                } catch { }
               }
               await chrome.storage.local.set({ vaultr_default_manager: false });
               sendResponse({ success: true, isControlled: false, isEdge: false });
@@ -1596,7 +1603,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
               .then((win) => {
                 const req = pendingPasskeyRequests.get(requestId);
                 if (!req) {
-                  if (win?.id) chrome.windows.remove(win.id).catch(() => {});
+                  if (win?.id) chrome.windows.remove(win.id).catch(() => { });
                   return;
                 }
                 if (win?.id) {
@@ -1732,7 +1739,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
               .then((win) => {
                 const req = pendingPasskeyRequests.get(requestId);
                 if (!req) {
-                  if (win?.id) chrome.windows.remove(win.id).catch(() => {});
+                  if (win?.id) chrome.windows.remove(win.id).catch(() => { });
                   return;
                 }
                 if (win?.id) {
@@ -1986,7 +1993,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
             const encryptedBlob = await encrypt(key, JSON.stringify(matchedPayload));
             const api = await getApiClient();
-            api.updateItem(matchedItem.id, { encryptedBlob }).catch(() => {});
+            api.updateItem(matchedItem.id, { encryptedBlob }).catch(() => { });
 
             resolvePendingPasskey(req.requestId, {
               handled: true,
@@ -2176,7 +2183,7 @@ chrome.tabs.onActivated.addListener(async (activeInfo) => {
     if (tab?.id && tab.url) {
       updateTabBadge(tab.id, tab.url);
     }
-  } catch {}
+  } catch { }
 });
 
 // React immediately when badge preference or domain matching toggles change

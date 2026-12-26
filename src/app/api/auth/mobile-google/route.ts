@@ -187,30 +187,18 @@ export async function POST(req: NextRequest) {
         );
       }
 
-      // Check user profile for disabled status & KDF metadata safely
-      let profile: {
-        displayName: string | null;
-        avatarUrl: string | null;
-        disabled: boolean | null;
-        kdfIterations: number | null;
-        kdfSalt: string | null;
-      } | undefined;
-      try {
-        const [p] = await db
-          .select({
-            displayName: userProfiles.displayName,
-            avatarUrl: userProfiles.avatarUrl,
-            disabled: userProfiles.disabled,
-            kdfIterations: userProfiles.kdfIterations,
-            kdfSalt: userProfiles.kdfSalt,
-          })
-          .from(userProfiles)
-          .where(eq(userProfiles.userId, existingUser.id))
-          .limit(1);
-        profile = p;
-      } catch (profileErr) {
-        console.warn("[POST /api/auth/mobile-google] Could not fetch profile details, continuing:", profileErr);
-      }
+      // Fetch profile for disabled status & KDF metadata; do not mask DB errors with legacy KDF defaults
+      const [profile] = await db
+        .select({
+          displayName: userProfiles.displayName,
+          avatarUrl: userProfiles.avatarUrl,
+          disabled: userProfiles.disabled,
+          kdfIterations: userProfiles.kdfIterations,
+          kdfSalt: userProfiles.kdfSalt,
+        })
+        .from(userProfiles)
+        .where(eq(userProfiles.userId, existingUser.id))
+        .limit(1);
 
       if (profile?.disabled) {
         return NextResponse.json(

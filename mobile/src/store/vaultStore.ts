@@ -1,6 +1,6 @@
 import { create } from "zustand";
-import { VaultItem, VaultrApiClient, deriveKey, resolveKdfParams, decrypt, encrypt, encryptBinary, decryptBinary, NewVaultItemPayload, Template, DEFAULT_CARD_EASTER_EGGS } from "@vaultr/core";
-import { cacheVaultItems, getCachedVaultItems, clearCachedVaultItems } from "../services/sync";
+import { VaultItem, VaultrApiClient, deriveKey, resolveKdfParams, type KdfParams, decrypt, encrypt, encryptBinary, decryptBinary, NewVaultItemPayload, Template, DEFAULT_CARD_EASTER_EGGS } from "@vaultr/core";
+import { cacheVaultItems, getCachedVaultItems, getCachedVaultSnapshot, clearCachedVaultItems, type OfflineKdfMeta } from "../services/sync";
 import { unlockWithBiometrics, clearBiometricPassword, getStoredPasswordChangedAt, setStoredPasswordChangedAt, clearStoredPasswordChangedAt } from "../services/biometrics";
 import { saveAccountSession, getSavedAccountSession, clearAccountSession, AccountUser } from "../services/auth";
 import { syncAutofillCredentials, clearAutofillCredentials, lockAutofillSession, getPendingPasskeys, acknowledgePendingPasskeys, getPendingLogins, acknowledgePendingLogins } from "../services/autofill";
@@ -25,6 +25,7 @@ interface VaultState {
   items: VaultItem[];
   cryptoKey: CryptoKey | Uint8Array | null;
   masterPassword: string | null;
+  activeUnlockKdf: KdfParams | null;
   isUnlocked: boolean;
   isLoading: boolean;
   isOnline: boolean;
@@ -171,6 +172,25 @@ export function getDefaultServerUrl(): string {
   return "https://vaultr.cvweb.qzz.io";
 }
 
+let twoFactorAttemptSeq = 0;
+let activeTwoFactorAttemptId: number | null = null;
+
+function getSnapshotKdfMeta(state: {
+  activeUnlockKdf: KdfParams | null;
+  accountUser: AccountUser | null;
+}): OfflineKdfMeta {
+  if (state.activeUnlockKdf) {
+    return {
+      kdfIterations: state.activeUnlockKdf.iterations,
+      kdfSalt: state.activeUnlockKdf.salt,
+    };
+  }
+  return {
+    kdfIterations: state.accountUser?.kdfIterations ?? null,
+    kdfSalt: state.accountUser?.kdfSalt ?? null,
+  };
+}
+
 export const useVaultStore = create<VaultState>((set, get) => ({
   accountUser: null,
   accountToken: null,
@@ -179,6 +199,7 @@ export const useVaultStore = create<VaultState>((set, get) => ({
   items: [],
   cryptoKey: null,
   masterPassword: null,
+  activeUnlockKdf: null,
   isUnlocked: false,
   isLoading: false,
   isOnline: true,
@@ -324,10 +345,12 @@ export const useVaultStore = create<VaultState>((set, get) => ({
   },
 
   clearTwoFactorPending: () => {
-    set({ twoFactorPending: null });
+    activeTwoFactorAttemptId = null;
+    set({ twoFactorPending: null, isLoading: false });
   },
 
   signInAccount: async (email: string, password: string, url: string) => {
+    activeTwoFactorAttemptId = null;
     set({ isLoading: true, twoFactorPending: null });
     try {
       const cleanUrl = url.replace(/\/+$/, "");
@@ -402,7 +425,8 @@ export const useVaultStore = create<VaultState>((set, get) => ({
   },
 
   registerAccount: async (name: string, username: string, email: string, password: string, url: string) => {
-    set({ isLoading: true });
+    activeTwoFactorAttemptId = null;
+    set({ isLoading: true, twoFactorPending: null });
     try {
       const cleanUrl = url.replace(/\/+$/, "");
       const res = await fetch(`${cleanUrl}/api/auth/mobile-register`, {
@@ -458,6 +482,7 @@ export const useVaultStore = create<VaultState>((set, get) => ({
   },
 
   signInWithGoogle: async (url) => {
+    activeTwoFactorAttemptId = null;
     set({ isLoading: true, twoFactorPending: null });
     try {
       const cleanUrl = (url || get().serverUrl).trim().replace(/\/+$/, "");
@@ -520,6 +545,9 @@ export const useVaultStore = create<VaultState>((set, get) => ({
     if (!pending) {
       throw new Error("No active two-factor challenge.");
     }
+    const attemptId = ++twoFactorAttemptSeq;
+    activeTwoFactorAttemptId = attemptId;
+    const isStale = () => activeTwoFactorAttemptId !== attemptId;
     set({ isLoading: true });
     try {
       const cleanUrl = pending.serverUrl.replace(/\/+$/, "");
@@ -538,8 +566,10 @@ export const useVaultStore = create<VaultState>((set, get) => ({
           trustDevice: true,
         }),
       });
+      if (isStale()) return;
 
       const data = await res.json().catch(() => ({}));
+      if (isStale()) return;
       if (!res.ok) {
         throw new Error(data?.error || data?.message || "Invalid verification code.");
       }
@@ -557,11 +587,22 @@ export const useVaultStore = create<VaultState>((set, get) => ({
         kdfIterations: data.user.kdfIterations,
         kdfSalt: data.user.kdfSalt ?? null,
       };
+      if (isStale()) return;
+
       await AsyncStorage.setItem(
         `vaultr_kdf_${user.id}`,
         JSON.stringify({ kdfIterations: user.kdfIterations ?? null, kdfSalt: user.kdfSalt ?? null })
       ).catch(() => {});
+      if (isStale()) return;
+
       await saveAccountSession(data.token, user, cleanUrl);
+      if (isStale()) {
+        // Attempt was cancelled or superseded during persistence; roll back persisted session
+        await clearAccountSession();
+        return;
+      }
+
+      activeTwoFactorAttemptId = null;
       set({
         accountToken: data.token,
         accountUser: user,
@@ -571,7 +612,13 @@ export const useVaultStore = create<VaultState>((set, get) => ({
         isLoading: false,
       });
     } catch (err: any) {
-      set({ isLoading: false });
+      if (activeTwoFactorAttemptId === attemptId) {
+        activeTwoFactorAttemptId = null;
+        set({ isLoading: false });
+      }
+      if (isStale()) {
+        return;
+      }
       throw err;
     }
   },
@@ -614,6 +661,7 @@ export const useVaultStore = create<VaultState>((set, get) => ({
     if (accountUser?.id) {
       await clearCachedVaultItems(accountUser.id);
     }
+    activeTwoFactorAttemptId = null;
     await clearAutofillCredentials();
     await clearBiometricPassword();
     await clearStoredPasswordChangedAt();
@@ -624,6 +672,7 @@ export const useVaultStore = create<VaultState>((set, get) => ({
       accountUser: null,
       isAuthenticated: false,
       lastPasswordChangedAt: null,
+      twoFactorPending: null,
     });
   },
 
@@ -717,14 +766,12 @@ export const useVaultStore = create<VaultState>((set, get) => ({
 
       const effectiveKdf = resolveKdfParams(accountUser.id, kdfProfile);
       let isOnline = true;
+      let offlineKdf: OfflineKdfMeta | null = null;
 
       // ⚡ Parallel: derive crypto key AND fetch items & custom folders concurrently
-      const [key, items, serverFolders] = await Promise.all([
+      const [initialKey, items, serverFolders] = await Promise.all([
         deriveKey(masterPassword, effectiveKdf.salt, effectiveKdf.iterations),
-        api.getItems().then(async (fetched) => {
-          await cacheVaultItems(fetched, accountUser?.id);
-          return fetched;
-        }).catch(async (err: any) => {
+        api.getItems().catch(async (err: any) => {
           if (
             err?.status === 401 ||
             (err?.message &&
@@ -736,14 +783,26 @@ export const useVaultStore = create<VaultState>((set, get) => ({
           }
           console.warn("[VaultStore] Remote fetch failed during unlock, loading offline cache:", err);
           isOnline = false;
-          const cached = await getCachedVaultItems(accountUser?.id);
-          if (!cached || cached.length === 0) {
+          const snap = await getCachedVaultSnapshot(accountUser?.id);
+          if (!snap.items || snap.items.length === 0) {
             throw new Error("No internet connection and no offline cached data found. Connect to internet to load your vault.");
           }
-          return cached;
+          offlineKdf = snap.kdf ?? null;
+          return snap.items;
         }),
         api.getFolders().catch(() => []),
       ]);
+
+      // Use the KDF parameters paired with the offline snapshot when falling back to cache
+      let key = initialKey;
+      let activeKdf = effectiveKdf;
+      if (!isOnline && offlineKdf) {
+        const snapKdf = resolveKdfParams(accountUser.id, offlineKdf);
+        if (snapKdf.iterations !== effectiveKdf.iterations || snapKdf.salt !== effectiveKdf.salt) {
+          activeKdf = snapKdf;
+          key = await deriveKey(masterPassword, snapKdf.salt, snapKdf.iterations);
+        }
+      }
 
       // Load cached custom folders and merge with server folders
       let customFolders: string[] = [];
@@ -780,9 +839,17 @@ export const useVaultStore = create<VaultState>((set, get) => ({
         }
       }
 
+      if (isOnline) {
+        await cacheVaultItems(items, accountUser?.id, {
+          kdfIterations: activeKdf.iterations,
+          kdfSalt: activeKdf.salt,
+        });
+      }
+
       set({
         cryptoKey: key,
         masterPassword,
+        activeUnlockKdf: activeKdf,
         items,
         customFolders,
         isUnlocked: true,
@@ -819,6 +886,7 @@ export const useVaultStore = create<VaultState>((set, get) => ({
       items: [],
       cryptoKey: null,
       masterPassword: null,
+      activeUnlockKdf: null,
       isUnlocked: false,
     });
   },
@@ -832,7 +900,7 @@ export const useVaultStore = create<VaultState>((set, get) => ({
         api.getItems(),
         api.getFolders().catch(() => []),
       ]);
-      await cacheVaultItems(items, accountUser?.id);
+      await cacheVaultItems(items, accountUser?.id, getSnapshotKdfMeta(get()));
 
       const cleanServerFolders = (serverFolders || []).map((f: any) => typeof f === "string" ? f : f?.name || f?.path || "").filter(Boolean);
       const cleanCurrentCustom = (get().customFolders || []).map((f: any) => typeof f === "string" ? f : f?.name || f?.path || "").filter(Boolean);
@@ -898,7 +966,7 @@ export const useVaultStore = create<VaultState>((set, get) => ({
     const createdItem = await api.createItem(payload);
     const updatedItems = [createdItem, ...get().items.filter((i) => i.id !== createdItem.id)];
     set({ items: updatedItems });
-    await cacheVaultItems(updatedItems, accountUser?.id);
+    await cacheVaultItems(updatedItems, accountUser?.id, getSnapshotKdfMeta(get()));
     setTimeout(() => {
       syncAutofillStore();
     }, 0);
@@ -932,7 +1000,7 @@ export const useVaultStore = create<VaultState>((set, get) => ({
     const serverUpdated = await api.updateItem(id, patch);
     const finalItems = get().items.map((i) => (i.id === id ? serverUpdated : i));
     set({ items: finalItems });
-    await cacheVaultItems(finalItems, accountUser?.id);
+    await cacheVaultItems(finalItems, accountUser?.id, getSnapshotKdfMeta(get()));
     setTimeout(() => {
       syncAutofillStore();
     }, 0);
@@ -949,7 +1017,7 @@ export const useVaultStore = create<VaultState>((set, get) => ({
     await api.updateItem(id, { deletedAt });
     const updatedItems = get().items.map((i) => (i.id === id ? { ...i, deletedAt } : i));
     set({ items: updatedItems });
-    await cacheVaultItems(updatedItems, accountUser?.id);
+    await cacheVaultItems(updatedItems, accountUser?.id, getSnapshotKdfMeta(get()));
     setTimeout(() => {
       syncAutofillStore();
     }, 0);
@@ -964,7 +1032,7 @@ export const useVaultStore = create<VaultState>((set, get) => ({
     await api.updateItem(id, { deletedAt: null });
     const updatedItems = get().items.map((i) => (i.id === id ? { ...i, deletedAt: null } : i));
     set({ items: updatedItems });
-    await cacheVaultItems(updatedItems, accountUser?.id);
+    await cacheVaultItems(updatedItems, accountUser?.id, getSnapshotKdfMeta(get()));
     setTimeout(() => {
       syncAutofillStore();
     }, 0);
@@ -979,7 +1047,7 @@ export const useVaultStore = create<VaultState>((set, get) => ({
     await api.hardDeleteItem(id);
     const updatedItems = get().items.filter((i) => i.id !== id);
     set({ items: updatedItems });
-    await cacheVaultItems(updatedItems, accountUser?.id);
+    await cacheVaultItems(updatedItems, accountUser?.id, getSnapshotKdfMeta(get()));
     setTimeout(() => {
       syncAutofillStore();
     }, 0);
@@ -997,7 +1065,7 @@ export const useVaultStore = create<VaultState>((set, get) => ({
     await api.updateItem(id, { favorite: newFav });
     const updatedItems = get().items.map((i) => (i.id === id ? { ...i, favorite: newFav } : i));
     set({ items: updatedItems });
-    await cacheVaultItems(updatedItems, accountUser?.id);
+    await cacheVaultItems(updatedItems, accountUser?.id, getSnapshotKdfMeta(get()));
   },
 
   addCustomFolder: async (folderPath: string) => {
@@ -1080,7 +1148,7 @@ export const useVaultStore = create<VaultState>((set, get) => ({
         ).sort();
 
     set({ items: updatedItems, customFolders: nextCustom });
-    await cacheVaultItems(updatedItems, accountUser?.id);
+    await cacheVaultItems(updatedItems, accountUser?.id, getSnapshotKdfMeta(get()));
     if (accountUser?.id) {
       try {
         await AsyncStorage.setItem(`vaultr_custom_folders_${accountUser.id}`, JSON.stringify(nextCustom));
@@ -1116,7 +1184,7 @@ export const useVaultStore = create<VaultState>((set, get) => ({
     );
 
     set({ items: updatedItems, customFolders: nextCustom });
-    await cacheVaultItems(updatedItems, accountUser?.id);
+    await cacheVaultItems(updatedItems, accountUser?.id, getSnapshotKdfMeta(get()));
     if (accountUser?.id) {
       try {
         await AsyncStorage.setItem(`vaultr_custom_folders_${accountUser.id}`, JSON.stringify(nextCustom));
@@ -1149,7 +1217,7 @@ export const useVaultStore = create<VaultState>((set, get) => ({
     }
 
     set({ items: updatedItems });
-    await cacheVaultItems(updatedItems, accountUser?.id);
+    await cacheVaultItems(updatedItems, accountUser?.id, getSnapshotKdfMeta(get()));
   },
 
   reencryptAllItems: async (reEncrypted) => {
@@ -1168,7 +1236,7 @@ export const useVaultStore = create<VaultState>((set, get) => ({
       blobMap.has(i.id) ? { ...i, encryptedBlob: blobMap.get(i.id)!, updatedAt: now } : i
     );
     set({ items: updatedItems });
-    await cacheVaultItems(updatedItems, accountUser?.id);
+    await cacheVaultItems(updatedItems, accountUser?.id, getSnapshotKdfMeta(get()));
   },
 
   fetchAttachments: async (vaultItemId: string) => {

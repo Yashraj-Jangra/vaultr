@@ -14,6 +14,7 @@ import {
   generateKdfSalt,
   generatePassphrase,
   generateRandomPassword,
+  normalizeRandomOptions,
   resolveKdfParams,
   rotateVaultCredentials,
   scorePassword,
@@ -23,8 +24,8 @@ describe("@vaultr/core Password Generator (#52)", () => {
   it("bundles the full 7,776-word EFF Large Wordlist", () => {
     assert.equal(EFF_WORDS.length, 7776);
     assert.equal(new Set(EFF_WORDS).size, 7776);
-    const phrase = generatePassphrase({ wordCount: 5, separator: "-", capitalize: false });
-    assert.equal(phrase.split("-").length, 5);
+    const phrase = generatePassphrase({ wordCount: 5, separator: " ", capitalize: false });
+    assert.equal(phrase.split(" ").length, 5);
   });
 
   it("preserves all enabled required character classes when minimums exceed length", () => {
@@ -85,6 +86,36 @@ describe("@vaultr/core KDF v2 & Portable Backups (#51)", () => {
     assert.equal(v2.version, 2);
     assert.equal(v2.iterations, VAULTR_KDF_ITERATIONS_V2);
     assert.equal(v2.salt, salt);
+  });
+
+  it("decrypts legacy v1 backups even when the random salt begins with '2\\x00' (overlapping v2 prefix)", async () => {
+    const enc = new TextEncoder();
+    const passphrase = "legacy-test-passphrase";
+    const salt = new Uint8Array(16).fill(0xab);
+    salt[0] = 0x32; // '2' -> makes header start with "vaultr-enc2"
+    salt[1] = 0x00;
+
+    // Derive v1 backup AES key manually with 100k iterations and encrypt JSON
+    const baseKey = await crypto.subtle.importKey("raw", enc.encode(passphrase), "PBKDF2", false, [
+      "deriveBits",
+      "deriveKey",
+    ]);
+    const aesKey = await crypto.subtle.deriveKey(
+      { name: "PBKDF2", salt, iterations: VAULTR_KDF_ITERATIONS_V1, hash: "SHA-256" },
+      baseKey,
+      { name: "AES-GCM", length: 256 },
+      false,
+      ["encrypt"]
+    );
+    const cipherBuf = await encryptBinary(aesKey, enc.encode('{"items":[]}'));
+    const magic = enc.encode("vaultr-enc");
+    const legacyEnvelope = new Uint8Array(magic.length + salt.length + cipherBuf.length);
+    legacyEnvelope.set(magic, 0);
+    legacyEnvelope.set(salt, magic.length);
+    legacyEnvelope.set(cipherBuf, magic.length + salt.length);
+
+    const plain = await decryptBackupEnvelope(passphrase, legacyEnvelope);
+    assert.equal(plain, '{"items":[]}');
   });
 
   it("roundtrips portable v2 encrypted backups and rejects wrong passphrases", async () => {
@@ -175,5 +206,66 @@ describe("@vaultr/core KDF v2 & Portable Backups (#51)", () => {
     assert.deepEqual(Array.from(verifiedBytes), [10, 20, 30, 40]);
     assert.deepEqual(capture.committed.stagedAttachmentTokens, ["signed-stage-token-1"]);
     assert.equal(capture.committed.kdfIterations, VAULTR_KDF_ITERATIONS_V2);
+  });
+
+  it("normalizes random generator minimums so enabled totals never exceed length", () => {
+    const clamped = normalizeRandomOptions(
+      {
+        length: 6,
+        useLower: true,
+        useUpper: true,
+        useDigits: true,
+        useSymbols: true,
+        pronounceable: false,
+        minUpper: 5,
+        minDigits: 5,
+        minSymbols: 5,
+        exclude: "",
+      },
+      5
+    );
+    assert.equal(clamped.minUpper + clamped.minDigits + clamped.minSymbols, 6);
+    assert.deepEqual([clamped.minUpper, clamped.minDigits, clamped.minSymbols], [2, 2, 2]);
+  });
+
+  it("forwards rotationId and aborts before committing when signal is aborted", async () => {
+    const oldKey = await deriveKey("old-pw", "user-2", 10_000);
+    const newKey = await deriveKey("new-pw", "salt-2", 10_000);
+    const blob = await encrypt(oldKey, JSON.stringify({ password: "x" }));
+    const controller = new AbortController();
+    let committedCalled = false;
+
+    const mockApi = {
+      getAllAttachments: async () => [],
+      downloadAttachment: async () => new ArrayBuffer(0),
+      reencryptAttachment: async () => ({ stageToken: "unused" }),
+      reencryptVault: async () => {
+        committedCalled = true;
+        return { success: true, count: 1, attachmentsUpdated: 0 };
+      },
+    };
+
+    const abortedApi = {
+      ...mockApi,
+      getAllAttachments: async () => {
+        controller.abort();
+        return [];
+      },
+    };
+
+    await assert.rejects(
+      () =>
+        rotateVaultCredentials({
+          oldKey,
+          newKey,
+          items: [{ id: "00000000-0000-0000-0000-000000000010", encryptedBlob: blob }],
+          api: abortedApi,
+          kdfIterations: VAULTR_KDF_ITERATIONS_V2,
+          kdfSalt: "salt-2",
+          signal: controller.signal,
+        }),
+      /cancelled/i
+    );
+    assert.equal(committedCalled, false);
   });
 });
