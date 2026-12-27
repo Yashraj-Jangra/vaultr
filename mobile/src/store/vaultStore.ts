@@ -597,8 +597,9 @@ export const useVaultStore = create<VaultState>((set, get) => ({
 
       await saveAccountSession(data.token, user, cleanUrl);
       if (isStale()) {
-        // Attempt was cancelled or superseded during persistence; roll back persisted session
-        await clearAccountSession();
+        // Attempt was cancelled or superseded during persistence; roll back only if we still own it
+        const { clearAccountSessionIfToken } = await import("../services/auth");
+        await clearAccountSessionIfToken(data.token);
         return;
       }
 

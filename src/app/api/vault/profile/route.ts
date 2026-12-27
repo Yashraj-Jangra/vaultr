@@ -96,7 +96,16 @@ export async function POST(req: NextRequest) {
       autoLockMinutes,
       kdfIterations,
       kdfSalt,
+      expectedUserId,
+      initializeOnly,
     } = body;
+
+    if (expectedUserId !== undefined && expectedUserId !== user.id) {
+      return NextResponse.json(
+        { error: "Account mismatch for queued profile update" },
+        { status: 409 }
+      );
+    }
 
     if (kdfIterations !== undefined || kdfSalt !== undefined) {
       return NextResponse.json(
@@ -119,27 +128,42 @@ export async function POST(req: NextRequest) {
       ...(autoLockMinutes !== undefined && { autoLockMinutes }),
     };
 
-    const setValues = {
-      ...(firstName !== undefined && { firstName }),
-      ...(lastName !== undefined && { lastName }),
-      ...(phone !== undefined && { phone }),
-      ...(displayName !== undefined && { displayName }),
-      ...(avatarUrl !== undefined && { avatarUrl }),
-      ...(lastPasswordChangedAt !== undefined && { lastPasswordChangedAt: lastPasswordChangedAt ? new Date(lastPasswordChangedAt) : null }),
-      ...(newDeviceEmailAlert !== undefined && { newDeviceEmailAlert }),
-      ...(requireVerificationOnNew !== undefined && { requireVerificationOnNew }),
-      ...(clipboardClearSeconds !== undefined && { clipboardClearSeconds }),
-      ...(autoLockMinutes !== undefined && { autoLockMinutes }),
-    };
+    const setValues = initializeOnly
+      ? {
+          ...(firstName !== undefined && {
+            firstName: sql`CASE WHEN ${userProfiles.firstName} IS NULL OR ${userProfiles.firstName} = '' THEN ${firstName} ELSE ${userProfiles.firstName} END`,
+          }),
+          ...(displayName !== undefined && {
+            displayName: sql`CASE WHEN ${userProfiles.displayName} IS NULL OR ${userProfiles.displayName} = '' THEN ${displayName} ELSE ${userProfiles.displayName} END`,
+          }),
+        }
+      : {
+          ...(firstName !== undefined && { firstName }),
+          ...(lastName !== undefined && { lastName }),
+          ...(phone !== undefined && { phone }),
+          ...(displayName !== undefined && { displayName }),
+          ...(avatarUrl !== undefined && { avatarUrl }),
+          ...(lastPasswordChangedAt !== undefined && { lastPasswordChangedAt: lastPasswordChangedAt ? new Date(lastPasswordChangedAt) : null }),
+          ...(newDeviceEmailAlert !== undefined && { newDeviceEmailAlert }),
+          ...(requireVerificationOnNew !== undefined && { requireVerificationOnNew }),
+          ...(clipboardClearSeconds !== undefined && { clipboardClearSeconds }),
+          ...(autoLockMinutes !== undefined && { autoLockMinutes }),
+        };
 
-    const [updated] = await db
-      .insert(userProfiles)
-      .values(insertValues)
-      .onConflictDoUpdate({
-        target: userProfiles.userId,
-        set: setValues,
-      })
-      .returning();
+    const [updated] = initializeOnly && Object.keys(setValues).length === 0
+      ? await db
+          .select()
+          .from(userProfiles)
+          .where(eq(userProfiles.userId, user.id))
+          .limit(1)
+      : await db
+          .insert(userProfiles)
+          .values(insertValues)
+          .onConflictDoUpdate({
+            target: userProfiles.userId,
+            set: setValues,
+          })
+          .returning();
 
     return NextResponse.json({ success: true, profile: updated });
   } catch (err) {

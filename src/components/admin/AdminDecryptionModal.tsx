@@ -3,6 +3,7 @@
 import React, { useState, useEffect } from "react";
 import { Lock, Unlock, X, Copy, Check } from "lucide-react";
 import { deriveKey, decrypt } from "@/hooks/useCrypto";
+import { VAULTR_KDF_ITERATIONS_V1 } from "@vaultr/core";
 
 interface Props {
   isOpen: boolean;
@@ -45,6 +46,7 @@ export function AdminDecryptionModal({ isOpen, onClose, encryptedBlob, itemId, u
   const [method, setMethod] = useState<"password" | "key">("password");
   const [password, setPassword] = useState("");
   const [salt, setSalt] = useState("");
+  const [kdfIterations, setKdfIterations] = useState(String(VAULTR_KDF_ITERATIONS_V1));
   const [manualKey, setManualKey] = useState("");
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -56,6 +58,7 @@ export function AdminDecryptionModal({ isOpen, onClose, encryptedBlob, itemId, u
       if (userId) {
         setSalt(userId);
       }
+      setKdfIterations(String(VAULTR_KDF_ITERATIONS_V1));
       setPassword("");
       setManualKey("");
       setError(null);
@@ -78,8 +81,13 @@ export function AdminDecryptionModal({ isOpen, onClose, encryptedBlob, itemId, u
       let key: CryptoKey;
 
       if (method === "password") {
-        // Derive key from password + salt
-        key = await deriveKey(password, salt || "vaultr");
+        const parsedIterations = Number.parseInt(kdfIterations, 10);
+        const iterations =
+          Number.isFinite(parsedIterations) && parsedIterations >= 10_000
+            ? parsedIterations
+            : VAULTR_KDF_ITERATIONS_V1;
+        // Derive key from password + salt + owner's KDF iteration count
+        key = await deriveKey(password, salt || "vaultr", iterations);
       } else {
         // Parse and import manual raw key
         const rawKeyBytes = parseManualKey(manualKey);
@@ -169,14 +177,28 @@ export function AdminDecryptionModal({ isOpen, onClose, encryptedBlob, itemId, u
                   <div className="space-y-4">
                     <div>
                       <label className="mb-2 block text-sm font-medium text-[var(--fg-muted)]">
-                        User ID (salt)
+                        KDF Salt (User ID or v2 Salt)
                       </label>
                       <input
                         type="text"
                         value={salt}
                         onChange={(e) => setSalt(e.target.value)}
                         className="w-full rounded-lg border border-[var(--border)] bg-[var(--bg)] p-2.5 text-[var(--fg)] focus:border-[var(--accent)] focus:outline-none font-mono text-sm"
-                        placeholder="User ID..."
+                        placeholder="User ID or KDF salt..."
+                        required
+                      />
+                    </div>
+                    <div>
+                      <label className="mb-2 block text-sm font-medium text-[var(--fg-muted)]">
+                        KDF Iterations (100000 legacy / 600000 v2)
+                      </label>
+                      <input
+                        type="number"
+                        min={10000}
+                        step={1}
+                        value={kdfIterations}
+                        onChange={(e) => setKdfIterations(e.target.value)}
+                        className="w-full rounded-lg border border-[var(--border)] bg-[var(--bg)] p-2.5 text-[var(--fg)] focus:border-[var(--accent)] focus:outline-none font-mono text-sm"
                         required
                       />
                     </div>

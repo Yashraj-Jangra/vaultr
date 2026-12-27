@@ -1,5 +1,12 @@
 import { NextRequest } from "next/server";
 
+export class AttachmentUploadValidationError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "AttachmentUploadValidationError";
+  }
+}
+
 export interface ParsedAttachmentUpload {
   vaultItemId: string | null;
   encryptedName: string | null;
@@ -17,12 +24,29 @@ export async function parseAttachmentUpload(req: NextRequest): Promise<ParsedAtt
   const contentType = req.headers.get("content-type") || "";
   if (contentType.includes("multipart/form-data")) {
     const formData = await req.formData();
-    vaultItemId = formData.get("vaultItemId") as string | null;
-    const encryptedFile = formData.get("encryptedFile") as File | null;
-    encryptedName = formData.get("encryptedName") as string | null;
-    mimeType = (formData.get("mimeType") as string | null) ?? "application/octet-stream";
-    if (encryptedFile) {
-      bytes = await encryptedFile.arrayBuffer();
+    const rawItemId = formData.get("vaultItemId");
+    const rawFile = formData.get("encryptedFile");
+    const rawEncryptedName = formData.get("encryptedName");
+    const rawMimeType = formData.get("mimeType");
+
+    if (rawItemId !== null && typeof rawItemId !== "string") {
+      throw new AttachmentUploadValidationError("Invalid vaultItemId field type");
+    }
+    if (rawEncryptedName !== null && typeof rawEncryptedName !== "string") {
+      throw new AttachmentUploadValidationError("Invalid encryptedName field type");
+    }
+    if (rawMimeType !== null && typeof rawMimeType !== "string") {
+      throw new AttachmentUploadValidationError("Invalid mimeType field type");
+    }
+    if (rawFile !== null && !(rawFile instanceof File)) {
+      throw new AttachmentUploadValidationError("Invalid encryptedFile field type");
+    }
+
+    vaultItemId = rawItemId;
+    encryptedName = rawEncryptedName;
+    mimeType = rawMimeType ?? "application/octet-stream";
+    if (rawFile) {
+      bytes = await rawFile.arrayBuffer();
     }
   } else {
     vaultItemId = req.headers.get("x-vault-item-id");

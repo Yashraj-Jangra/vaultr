@@ -185,7 +185,7 @@ function clearPendingProfileIfUnchanged(email: string, expectedRaw: string): voi
   } catch { /* ignore */ }
 }
 
-async function syncPendingProfileForEmail(email: string): Promise<void> {
+async function syncPendingProfileForEmail(uid: string, email: string): Promise<void> {
   const cleanEmail = email.trim().toLowerCase();
   const existing = pendingProfileSyncInFlight.get(cleanEmail);
   if (existing) return existing;
@@ -204,6 +204,8 @@ async function syncPendingProfileForEmail(email: string): Promise<void> {
         credentials: "include",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
+          expectedUserId: uid,
+          initializeOnly: true,
           ...(entry.parsed.firstName ? { firstName: entry.parsed.firstName } : {}),
           ...(entry.parsed.displayName ? { displayName: entry.parsed.displayName } : {}),
         }),
@@ -231,7 +233,7 @@ export function VaultAuthObserver() {
   }, [uid, isPending]);
   useEffect(() => {
     if (!isPending && uid && email) {
-      void syncPendingProfileForEmail(email);
+      void syncPendingProfileForEmail(uid, email);
     }
   }, [isPending, uid, email]);
   return null;
@@ -372,9 +374,10 @@ export const useAuth = () => {
             ...(displayName ? { displayName } : {}),
           });
           // Sync now if verification isn't pending; otherwise VaultAuthObserver retries after verified sign-in
+          const immediateUserId = (result.data as { user?: { id?: string } | null } | null)?.user?.id;
           const hasImmediateToken = Boolean((result.data as { token?: string | null } | null)?.token);
-          if (hasImmediateToken) {
-            await syncPendingProfileForEmail(cleanEmail);
+          if (hasImmediateToken && immediateUserId) {
+            await syncPendingProfileForEmail(immediateUserId, cleanEmail);
           }
         }
       } catch (err) {

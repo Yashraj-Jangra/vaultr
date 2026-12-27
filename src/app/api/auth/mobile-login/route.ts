@@ -6,6 +6,8 @@ import { toPublicUrl } from "@/lib/storage";
 import { auth } from "@/lib/auth/auth";
 import { APIError } from "better-auth/api";
 import { VAULTR_KDF_ITERATIONS_V1 } from "@vaultr/core";
+import { session as sessionTable } from "@/db/schema";
+import { trackSession } from "@/lib/sessionMeta";
 import {
   createMobile2faToken,
   extractTwoFactorCookiePair,
@@ -102,6 +104,19 @@ export async function POST(req: NextRequest) {
     }
     responseUser.kdfIterations = profile?.kdfIterations ?? VAULTR_KDF_ITERATIONS_V1;
     responseUser.kdfSalt = profile?.kdfSalt ?? null;
+
+    if (data.token) {
+      db.select({ id: sessionTable.id })
+        .from(sessionTable)
+        .where(eq(sessionTable.token, data.token))
+        .limit(1)
+        .then(([sess]) => {
+          if (sess?.id) {
+            void trackSession(sess.id, data.user.id, req);
+          }
+        })
+        .catch(() => {});
+    }
 
     const okRes = NextResponse.json({ ...data, user: responseUser });
     const setCookie = rawRes.headers.get("set-cookie");

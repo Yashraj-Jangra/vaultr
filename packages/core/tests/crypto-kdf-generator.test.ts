@@ -50,7 +50,7 @@ describe("@vaultr/core Password Generator (#52)", () => {
     }
   });
 
-  it("supports pronounceable mode cleanly", () => {
+  it("supports pronounceable mode cleanly and rejects excluding all vowels/consonants", () => {
     const pw = generateRandomPassword({
       length: 14,
       useLower: true,
@@ -65,6 +65,29 @@ describe("@vaultr/core Password Generator (#52)", () => {
     });
     assert.equal(pw.length, 14);
     assert.equal(pw.includes("a"), false);
+    assert.throws(() =>
+      generateRandomPassword({
+        length: 14,
+        useLower: true,
+        useUpper: false,
+        useDigits: false,
+        useSymbols: false,
+        pronounceable: true,
+        minUpper: 0,
+        minDigits: 0,
+        minSymbols: 0,
+        exclude: "aeiou",
+      })
+    );
+  });
+
+  it("preserves stored kdfSalt verbatim without trimming whitespace", () => {
+    const resolved = resolveKdfParams("user-123", {
+      kdfIterations: VAULTR_KDF_ITERATIONS_V2,
+      kdfSalt: " salt ",
+    });
+    assert.equal(resolved.salt, " salt ");
+    assert.equal(resolved.version, 2);
   });
 
   it("scores multi-word EFF passphrases conservatively instead of character entropy", () => {

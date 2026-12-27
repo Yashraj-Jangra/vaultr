@@ -15,10 +15,23 @@ export interface AccountUser {
   providers?: string[];
 }
 
+let authPersistenceChain: Promise<unknown> = Promise.resolve();
+
+function enqueueAuthPersistence<T>(op: () => Promise<T>): Promise<T> {
+  const run = authPersistenceChain.then(op, op);
+  authPersistenceChain = run.then(
+    () => undefined,
+    () => undefined
+  );
+  return run;
+}
+
 export async function saveAccountSession(token: string, user: AccountUser, serverUrl: string): Promise<void> {
-  await SecureStore.setItemAsync(ACCOUNT_TOKEN_KEY, token);
-  await SecureStore.setItemAsync(ACCOUNT_USER_KEY, JSON.stringify(user));
-  await SecureStore.setItemAsync(SERVER_URL_KEY, serverUrl);
+  return enqueueAuthPersistence(async () => {
+    await SecureStore.setItemAsync(ACCOUNT_TOKEN_KEY, token);
+    await SecureStore.setItemAsync(ACCOUNT_USER_KEY, JSON.stringify(user));
+    await SecureStore.setItemAsync(SERVER_URL_KEY, serverUrl);
+  });
 }
 
 export async function getSavedAccountSession(): Promise<{ token: string | null; user: AccountUser | null; serverUrl: string | null }> {
@@ -34,9 +47,23 @@ export async function getSavedAccountSession(): Promise<{ token: string | null; 
 }
 
 export async function clearAccountSession(): Promise<void> {
-  try {
-    await SecureStore.deleteItemAsync(ACCOUNT_TOKEN_KEY);
-    await SecureStore.deleteItemAsync(ACCOUNT_USER_KEY);
-  } catch {}
+  return enqueueAuthPersistence(async () => {
+    try {
+      await SecureStore.deleteItemAsync(ACCOUNT_TOKEN_KEY);
+      await SecureStore.deleteItemAsync(ACCOUNT_USER_KEY);
+    } catch {}
+  });
+}
+
+export async function clearAccountSessionIfToken(expectedToken: string): Promise<void> {
+  return enqueueAuthPersistence(async () => {
+    try {
+      const current = await SecureStore.getItemAsync(ACCOUNT_TOKEN_KEY);
+      if (current === expectedToken) {
+        await SecureStore.deleteItemAsync(ACCOUNT_TOKEN_KEY);
+        await SecureStore.deleteItemAsync(ACCOUNT_USER_KEY);
+      }
+    } catch {}
+  });
 }
 

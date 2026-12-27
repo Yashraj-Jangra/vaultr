@@ -110,8 +110,11 @@ function shuffleString(str: string): string {
 
 function generatePronounceable(length: number, exclude: string): string {
   const ex = new Set(exclude.split(""));
-  const vAll = "aeiou".split("").filter((ch) => !ex.has(ch)).join("") || "aeiou";
-  const cAll = "bcdfghjklmnpqrstvwxyz".split("").filter((ch) => !ex.has(ch)).join("") || "bcdfghjklmnpqrstvwxyz";
+  const vAll = "aeiou".split("").filter((ch) => !ex.has(ch)).join("");
+  const cAll = "bcdfghjklmnpqrstvwxyz".split("").filter((ch) => !ex.has(ch)).join("");
+  if (!vAll || !cAll) {
+    throw new Error("Excluded characters remove all vowels or consonants required for pronounceable mode.");
+  }
   let result = "";
   let useVowel = secureRandInt(2) === 0;
   for (let i = 0; i < length; i++) {

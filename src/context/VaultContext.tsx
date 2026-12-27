@@ -434,17 +434,20 @@ export function VaultProvider({ children }: { children: React.ReactNode }) {
     let cancelled = false;
     setIsRestoring(true);
     (async () => {
+      let expectedKdfGen = kdfGenRef.current;
       try {
         const session = await loadVaultSession(uid, autoLockMinutes);
         if (!session || cancelled || signal.aborted) return;
 
         // Verify saved session KDF parameters match live server profile before exposing the key
         let serverProfile: { kdfIterations?: number | null; kdfSalt?: string | null } | null = null;
+        expectedKdfGen = kdfGenRef.current;
         const snap = kdfStateRef.current;
         if (snap.uid === uid && snap.status === "loaded" && snap.profile) {
           serverProfile = snap.profile;
         } else {
           const restoreGen = ++kdfGenRef.current;
+          expectedKdfGen = restoreGen;
           try {
             const profRes = await fetch("/api/vault/profile", { credentials: "include" });
             if (profRes.ok) {
@@ -462,7 +465,7 @@ export function VaultProvider({ children }: { children: React.ReactNode }) {
           }
         }
 
-        if (cancelled || signal.aborted) return;
+        if (cancelled || signal.aborted || kdfGenRef.current !== expectedKdfGen) return;
         if (!serverProfile || session.kdfIterations === undefined) {
           await clearVaultSession(uid);
           return;
@@ -480,7 +483,9 @@ export function VaultProvider({ children }: { children: React.ReactNode }) {
 
         setVaultKey({ key: session.cryptoKey, uid, signal, kdf: liveKdf, fromSession: true });
       } catch {
-        if (!cancelled && !signal.aborted) await clearVaultSession(uid);
+        if (!cancelled && !signal.aborted && kdfGenRef.current === expectedKdfGen) {
+          await clearVaultSession(uid);
+        }
       } finally {
         if (!cancelled) setIsRestoring(false);
       }

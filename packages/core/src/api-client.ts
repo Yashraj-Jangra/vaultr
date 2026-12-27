@@ -315,14 +315,34 @@ export class VaultrApiClient {
     stagedAttachmentTokens?: string[];
     kdfIterations?: number;
     kdfSalt?: string | null;
-  }): Promise<{ success: boolean; count: number; attachmentsUpdated?: number }> {
+    signal?: AbortSignal;
+  }): Promise<{
+    success: boolean;
+    count: number;
+    attachmentsUpdated?: number;
+    lastPasswordChangedAt?: string;
+  }> {
     const CHUNK_SIZE = 250;
-    const { items, stagedAttachmentTokens, kdfIterations, kdfSalt, rotationId } = payload;
+    const { items, stagedAttachmentTokens, kdfIterations, kdfSalt, rotationId, signal } = payload;
+
+    const assertNotAborted = () => {
+      if (signal?.aborted) {
+        throw new Error("Password rotation was cancelled.");
+      }
+    };
+
+    assertNotAborted();
 
     // Single-request fast path when item count fits cleanly in one batch
     if (items.length <= CHUNK_SIZE) {
-      return this.request<{ success: boolean; count: number; attachmentsUpdated?: number }>("/api/vault/items/reencrypt", {
+      return this.request<{
+        success: boolean;
+        count: number;
+        attachmentsUpdated?: number;
+        lastPasswordChangedAt?: string;
+      }>("/api/vault/items/reencrypt", {
         method: "POST",
+        signal,
         body: JSON.stringify({
           action: "commit",
           ...(rotationId ? { rotationId } : {}),
@@ -338,10 +358,12 @@ export class VaultrApiClient {
     const effectiveRotationId = rotationId || generateSecureId();
     const totalBatches = Math.ceil(items.length / CHUNK_SIZE);
     for (let i = 0; i < items.length; i += CHUNK_SIZE) {
+      assertNotAborted();
       const batch = items.slice(i, i + CHUNK_SIZE);
       const batchIndex = Math.floor(i / CHUNK_SIZE);
       await this.request<{ success: boolean; staged: number }>("/api/vault/items/reencrypt", {
         method: "POST",
+        signal,
         body: JSON.stringify({
           action: "stage_items",
           rotationId: effectiveRotationId,
@@ -352,8 +374,15 @@ export class VaultrApiClient {
       });
     }
 
-    return this.request<{ success: boolean; count: number; attachmentsUpdated?: number }>("/api/vault/items/reencrypt", {
+    assertNotAborted();
+    return this.request<{
+      success: boolean;
+      count: number;
+      attachmentsUpdated?: number;
+      lastPasswordChangedAt?: string;
+    }>("/api/vault/items/reencrypt", {
       method: "POST",
+      signal,
       body: JSON.stringify({
         action: "commit",
         rotationId: effectiveRotationId,

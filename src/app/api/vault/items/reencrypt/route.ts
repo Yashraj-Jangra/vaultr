@@ -205,11 +205,27 @@ export async function POST(req: NextRequest) {
     }
 
     const oldS3KeysToDelete: string[] = [];
+    const oldCleanupRecords: Array<{ id: string; s3Key: string }> = [];
     let committedItemsCount = 0;
     let attachmentsUpdated = 0;
+    const commitTime = new Date();
 
     await db.transaction(async (tx) => {
       const now = new Date();
+      // Lock user_profiles first so concurrent folder/item/attachment mutations share one lock order.
+      if (kdfIterations !== undefined || kdfSalt !== undefined || verifiedClaims.length > 0) {
+        await tx
+          .insert(userProfiles)
+          .values({ userId: user.id })
+          .onConflictDoNothing({ target: userProfiles.userId });
+
+        await tx
+          .select({ userId: userProfiles.userId })
+          .from(userProfiles)
+          .where(eq(userProfiles.userId, user.id))
+          .for("update");
+      }
+
       // 1. Collect & consume any staged item batches + manifest for this rotationId
       const itemMap = new Map<string, string>();
       if (rotationId) {
@@ -375,8 +391,37 @@ export async function POST(req: NextRequest) {
         }
       }
 
-      // 3. Update all re-encrypted vault items atomically
-      const commitTime = new Date();
+      // 3. Reconcile live vault membership when rotating KDF metadata so a settings-only
+      // commit on a nonempty vault or a snapshot missing newly added items/attachments is rejected.
+      if (kdfIterations !== undefined || kdfSalt !== undefined) {
+        const liveItemRows = await tx
+          .select({ id: vaultItems.id })
+          .from(vaultItems)
+          .where(eq(vaultItems.userId, user.id));
+        const submittedItemIds = new Set(combinedItems.map((it) => it.id));
+        const missingItems = liveItemRows.filter((row) => !submittedItemIds.has(row.id));
+        if (missingItems.length > 0) {
+          throw new RotationHttpError(
+            409,
+            "Vault items changed during rotation; please retry with the latest snapshot."
+          );
+        }
+
+        const liveAttachmentRows = await tx
+          .select({ id: vaultAttachments.id })
+          .from(vaultAttachments)
+          .where(eq(vaultAttachments.userId, user.id));
+        const claimedAttachmentIds = new Set(verifiedClaims.map((c) => c.attachmentId));
+        const missingAttachments = liveAttachmentRows.filter((row) => !claimedAttachmentIds.has(row.id));
+        if (missingAttachments.length > 0) {
+          throw new RotationHttpError(
+            409,
+            "Vault attachments changed during rotation; please retry with the latest snapshot."
+          );
+        }
+      }
+
+      // 4. Update all re-encrypted vault items atomically
       for (const item of combinedItems) {
         await tx
           .update(vaultItems)
@@ -388,7 +433,19 @@ export async function POST(req: NextRequest) {
         committedItemsCount++;
       }
 
-      // 4. Commit KDF rotation metadata atomically in the exact same transaction
+      // 5. Record durable pending S3 deletions before committing pointer switches
+      for (const oldKey of oldS3KeysToDelete) {
+        const cleanupId = randomUUID();
+        await tx.insert(verification).values({
+          id: cleanupId,
+          identifier: `rot-cleanup:${user.id}:${cleanupId}`,
+          value: JSON.stringify({ s3Key: oldKey, sizeBytes: 0 }),
+          expiresAt: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000),
+        });
+        oldCleanupRecords.push({ id: cleanupId, s3Key: oldKey });
+      }
+
+      // 6. Commit KDF rotation metadata atomically in the exact same transaction
       if (kdfIterations !== undefined || kdfSalt !== undefined) {
         await tx
           .insert(userProfiles)
@@ -409,14 +466,20 @@ export async function POST(req: NextRequest) {
       }
     });
 
-    if (oldS3KeysToDelete.length > 0) {
-      await Promise.allSettled(oldS3KeysToDelete.map((key) => deleteAttachment(key)));
+    if (oldCleanupRecords.length > 0) {
+      await Promise.allSettled(
+        oldCleanupRecords.map(async ({ id: cid, s3Key }) => {
+          await deleteAttachment(s3Key);
+          await db.delete(verification).where(eq(verification.id, cid));
+        })
+      );
     }
 
     return NextResponse.json({
       success: true,
       count: committedItemsCount,
       attachmentsUpdated,
+      lastPasswordChangedAt: commitTime.toISOString(),
     });
   } catch (err) {
     if (err instanceof Response) return err;

@@ -391,7 +391,7 @@ export function AccountSettingsScreen({ navigation }: any) {
         getCookies: async () => `better-auth.session_token=${accountToken}`,
       });
 
-      const { reEncryptedItems } = await rotateVaultCredentials({
+      const { reEncryptedItems, lastPasswordChangedAt: committedAt } = await rotateVaultCredentials({
         oldKey,
         newKey: newDerivedKey,
         items,
@@ -409,7 +409,7 @@ export function AccountSettingsScreen({ navigation }: any) {
         kdfIterations: nextIterations,
         kdfSalt: nextSalt,
       });
-      const now = new Date().toISOString();
+      const now = committedAt || new Date().toISOString();
       useVaultStore.setState({
         items: updated,
         masterPassword: newMasterPw,

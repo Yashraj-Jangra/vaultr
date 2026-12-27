@@ -4,9 +4,9 @@ import { NextRequest, NextResponse } from "next/server";
 import { verifyUserToken } from "@/lib/auth/verifyUser";
 import { db } from "@/db";
 import { vaultAttachments, userProfiles, verification } from "@/db/schema";
-import { and, eq, like, lt, sql } from "drizzle-orm";
+import { and, eq, like, lt, or, sql } from "drizzle-orm";
 import { deleteAttachment, uploadAttachment } from "@/lib/storage";
-import { parseAttachmentUpload } from "@/lib/attachmentPayload";
+import { parseAttachmentUpload, AttachmentUploadValidationError } from "@/lib/attachmentPayload";
 import { createStagedAttachmentToken } from "@/lib/rotationStageToken";
 import { randomUUID } from "crypto";
 
@@ -47,7 +47,15 @@ export async function POST(
       return NextResponse.json({ error: "Attachment not found" }, { status: 404 });
     }
 
-    const parsed = await parseAttachmentUpload(req);
+    let parsed;
+    try {
+      parsed = await parseAttachmentUpload(req);
+    } catch (parseErr) {
+      if (parseErr instanceof AttachmentUploadValidationError) {
+        return NextResponse.json({ error: parseErr.message }, { status: 400 });
+      }
+      throw parseErr;
+    }
     const newSize = parsed.buffer.byteLength;
     if (newSize === 0 || !parsed.encryptedName) {
       return NextResponse.json(
@@ -79,28 +87,34 @@ export async function POST(
       }
       const rotationId = rawRotId;
 
-      // Prune expired rotation stage rows + abandoned S3 objects first
+      // Retry expired rotation stage rows + pending durable cleanup records before uploading
       const now = new Date();
       const expiredRows = await db
-        .delete(verification)
+        .select({ id: verification.id, value: verification.value })
+        .from(verification)
         .where(
           and(
             like(verification.identifier, `rot-att:${user.id}:%`),
             lt(verification.expiresAt, now)
           )
-        )
-        .returning({ value: verification.value });
+        );
+      const pendingCleanupRows = await db
+        .select({ id: verification.id, value: verification.value })
+        .from(verification)
+        .where(like(verification.identifier, `rot-cleanup:${user.id}:%`));
 
-      if (expiredRows.length > 0) {
+      const toClean = [...expiredRows, ...pendingCleanupRows];
+      if (toClean.length > 0) {
         await Promise.allSettled(
-          expiredRows.map(async (r) => {
+          toClean.map(async (r) => {
             try {
               const meta = JSON.parse(r.value) as Partial<StoredStageMeta>;
               if (meta?.s3Key && meta.s3Key.startsWith(`${user.id}/`)) {
                 await deleteAttachment(meta.s3Key);
               }
+              await db.delete(verification).where(eq(verification.id, r.id));
             } catch {
-              // Ignore malformed expired record
+              // Keep record so a subsequent rotation retries deletion until S3 confirms it
             }
           })
         );
@@ -181,6 +195,12 @@ export async function POST(
           if (!lockedAttachment) {
             return { error: "Attachment not found", status: 404 as const };
           }
+          if (lockedAttachment.s3Key !== existing.s3Key) {
+            return {
+              error: "Attachment changed during upload. Please retry rotation.",
+              status: 409 as const,
+            };
+          }
 
           const [lockedProfile] = await tx
             .select({
@@ -195,19 +215,27 @@ export async function POST(
           const activeStages = await tx
             .select()
             .from(verification)
-            .where(like(verification.identifier, `rot-att:${user.id}:%`))
+            .where(
+              or(
+                like(verification.identifier, `rot-att:${user.id}:%`),
+                like(verification.identifier, `rot-cleanup:${user.id}:%`)
+              )
+            )
             .for("update");
 
           const activeRotationIds = new Set<string>([rotationId]);
           let activeStagedBytes = 0;
-          const oldKeys: string[] = [];
+          const oldKeys: Array<{ s3Key: string; sizeBytes: number }> = [];
 
           for (const row of activeStages) {
             try {
               const meta = JSON.parse(row.value) as Partial<StoredStageMeta>;
               if (row.identifier === targetIdent) {
                 if (meta.s3Key && meta.s3Key.startsWith(`${user.id}/`)) {
-                  oldKeys.push(meta.s3Key);
+                  oldKeys.push({
+                    s3Key: meta.s3Key,
+                    sizeBytes: typeof meta.sizeBytes === "number" && Number.isFinite(meta.sizeBytes) ? meta.sizeBytes : 0,
+                  });
                 }
                 continue;
               }
@@ -234,12 +262,24 @@ export async function POST(
 
           await tx.delete(verification).where(eq(verification.identifier, targetIdent));
 
+          const supersededCleanups: Array<{ id: string; s3Key: string }> = [];
+          for (const oldEntry of oldKeys) {
+            const cleanupId = randomUUID();
+            await tx.insert(verification).values({
+              id: cleanupId,
+              identifier: `rot-cleanup:${user.id}:${cleanupId}`,
+              value: JSON.stringify({ s3Key: oldEntry.s3Key, sizeBytes: oldEntry.sizeBytes }),
+              expiresAt: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000),
+            });
+            supersededCleanups.push({ id: cleanupId, s3Key: oldEntry.s3Key });
+          }
+
           const stageMeta: StoredStageMeta = {
             stageId,
             rotationId,
             attachmentId: lockedAttachment.id,
             s3Key: newS3Key,
-            expectedOldS3Key: lockedAttachment.s3Key,
+            expectedOldS3Key: existing.s3Key,
             sizeBytes: newSize,
           };
 
@@ -253,7 +293,8 @@ export async function POST(
           return {
             ok: true as const,
             oldKeys,
-            expectedOldS3Key: lockedAttachment.s3Key,
+            supersededCleanups,
+            expectedOldS3Key: existing.s3Key,
             attachmentId: lockedAttachment.id,
           };
         });
@@ -264,7 +305,7 @@ export async function POST(
         }
 
         stageRegistered = true;
-        supersededStagedKeys = regResult.oldKeys;
+        supersededStagedKeys = regResult.oldKeys.map((k) => k.s3Key);
 
         const stageToken = createStagedAttachmentToken({
           stageId,
@@ -278,8 +319,13 @@ export async function POST(
           sizeBytes: newSize,
         });
 
-        if (supersededStagedKeys.length > 0) {
-          await Promise.allSettled(supersededStagedKeys.map((k) => deleteAttachment(k)));
+        if (regResult.supersededCleanups.length > 0) {
+          await Promise.allSettled(
+            regResult.supersededCleanups.map(async ({ id: cid, s3Key }) => {
+              await deleteAttachment(s3Key);
+              await db.delete(verification).where(eq(verification.id, cid));
+            })
+          );
         }
 
         return NextResponse.json({ stageToken, s3Key: newS3Key });
@@ -346,7 +392,18 @@ export async function POST(
           .where(and(eq(vaultAttachments.id, locked.id), eq(vaultAttachments.userId, user.id)))
           .returning();
 
-        return { status: 200 as const, row, oldKey: locked.s3Key };
+        let oldCleanupRecordId: string | null = null;
+        if (locked.s3Key && locked.s3Key !== newS3Key) {
+          oldCleanupRecordId = randomUUID();
+          await tx.insert(verification).values({
+            id: oldCleanupRecordId,
+            identifier: `rot-cleanup:${user.id}:${oldCleanupRecordId}`,
+            value: JSON.stringify({ s3Key: locked.s3Key, sizeBytes: locked.sizeBytes }),
+            expiresAt: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000),
+          });
+        }
+
+        return { status: 200 as const, row, oldKey: locked.s3Key, oldCleanupRecordId };
       });
 
       if (txResult.status !== 200) {
@@ -354,8 +411,13 @@ export async function POST(
         return NextResponse.json({ error: txResult.error }, { status: txResult.status });
       }
 
-      if (txResult.oldKey && txResult.oldKey !== newS3Key) {
-        await deleteAttachment(txResult.oldKey).catch(() => {});
+      if (txResult.oldKey && txResult.oldKey !== newS3Key && txResult.oldCleanupRecordId) {
+        try {
+          await deleteAttachment(txResult.oldKey);
+          await db.delete(verification).where(eq(verification.id, txResult.oldCleanupRecordId));
+        } catch {
+          // Retain durable cleanup record for retry
+        }
       }
 
       return NextResponse.json({ attachment: txResult.row });
