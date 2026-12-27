@@ -2,6 +2,8 @@ import { NextRequest, NextResponse } from "next/server";
 import { verifyAdminToken } from "@/lib/auth/verifyAdmin";
 import { spawn } from "child_process";
 import path from "path";
+import os from "os";
+import { randomUUID } from "crypto";
 import fs from "fs/promises";
 import { createWriteStream, existsSync } from "fs";
 import { createGzip } from "zlib";
@@ -47,15 +49,36 @@ export async function POST(req: NextRequest) {
     const resolvedSslMode = sslMode || mapSslParamToMode(sslParam);
     const requiresCertVerification =
       resolvedSslMode === "verify-full" || resolvedSslMode === "verify-ca";
-    const resolvedSslRootCert =
-      sslRootCert ||
-      process.env.PGSSLROOTCERT ||
-      process.env.NODE_EXTRA_CA_CERTS ||
-      (requiresCertVerification
-        ? ["/etc/ssl/certs/ca-certificates.crt", "/etc/ssl/cert.pem"].find((p) => existsSync(p))
-        : undefined);
+    const explicitRootCert = sslRootCert || process.env.PGSSLROOTCERT || undefined;
+    const systemRootCert = ["/etc/ssl/certs/ca-certificates.crt", "/etc/ssl/cert.pem"].find((p) =>
+      existsSync(p)
+    );
+    const extraCaCertPath = process.env.NODE_EXTRA_CA_CERTS;
+    const hasExtraCaCert = Boolean(extraCaCertPath && existsSync(extraCaCertPath));
+
+    let tempCombinedCaPath: string | null = null;
+    let resolvedSslRootCert: string | undefined = explicitRootCert;
+
+    if (!explicitRootCert && requiresCertVerification) {
+      if (systemRootCert && hasExtraCaCert && extraCaCertPath) {
+        const [systemPem, extraPem] = await Promise.all([
+          fs.readFile(systemRootCert, "utf8"),
+          fs.readFile(extraCaCertPath, "utf8"),
+        ]);
+        tempCombinedCaPath = path.join(os.tmpdir(), `vaultr-pg-ca-${randomUUID()}.pem`);
+        await fs.writeFile(tempCombinedCaPath, `${systemPem.trimEnd()}\n\n${extraPem.trimStart()}`, {
+          mode: 0o600,
+        });
+        resolvedSslRootCert = tempCombinedCaPath;
+      } else {
+        resolvedSslRootCert = systemRootCert || (hasExtraCaCert ? extraCaCertPath : undefined);
+      }
+    }
 
     if (!sslMode && (sslParam === "true" || sslParam === "1" || sslParam === "require") && !resolvedSslRootCert) {
+      if (tempCombinedCaPath) {
+        await fs.unlink(tempCombinedCaPath).catch(() => {});
+      }
       return NextResponse.json(
         {
           error:
@@ -149,6 +172,10 @@ export async function POST(req: NextRequest) {
     } catch (err) {
       await fs.unlink(tempPath).catch(() => {});
       throw err;
+    } finally {
+      if (tempCombinedCaPath) {
+        await fs.unlink(tempCombinedCaPath).catch(() => {});
+      }
     }
 
     return NextResponse.json({ success: true, file: filename });

@@ -2039,47 +2039,23 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
                       ? new Date(raw).toISOString()
                       : undefined;
                   };
-                  const getItemBlob = (item: VaultItem | undefined): string | undefined =>
-                    (item as { encryptedBlob?: string; encrypted_blob?: string } | undefined)?.encryptedBlob ??
-                    (item as { encrypted_blob?: string } | undefined)?.encrypted_blob;
 
                   const committedUpdatedAt = getItemUpdatedAtIso(newItem);
                   let rollbackOk = false;
                   if (supportsConditionalWrite && committedUpdatedAt) {
-                    const tryDelete = async (targetUpdatedAt: string): Promise<"deleted" | "conflict" | "failed"> => {
-                      try {
-                        await api.hardDeleteItem(newItem.id, {
-                          expectedUpdatedAt: targetUpdatedAt,
-                        });
-                        return "deleted";
-                      } catch (rollbackErr: any) {
-                        if (rollbackErr?.status === 404) return "deleted";
-                        if (rollbackErr?.status === 409) return "conflict";
-                        console.error("[VaultR Passkey] Failed to remove orphaned passkey after cancellation:", rollbackErr);
-                        return "failed";
-                      }
-                    };
-
-                    const firstAttempt = await tryDelete(committedUpdatedAt);
-                    if (firstAttempt === "deleted") {
+                    try {
+                      await api.hardDeleteItem(newItem.id, {
+                        expectedUpdatedAt: committedUpdatedAt,
+                      });
                       rollbackOk = true;
-                    } else if (firstAttempt === "conflict") {
-                      try {
-                        const currentItems = await api.getItems();
-                        const currentItem = currentItems.find((i) => i.id === newItem.id);
-                        const currentUpdatedAt = getItemUpdatedAtIso(currentItem);
-                        if (!currentItem) {
-                          rollbackOk = true;
-                        } else if (getItemBlob(currentItem) !== encryptedBlob) {
-                          // Item payload was edited after creation; preserve the user's newer changes.
-                          rollbackOk = true;
-                        } else if (currentUpdatedAt) {
-                          // Server still refuses conditional DELETE with 409 if an attachment was added.
-                          const secondAttempt = await tryDelete(currentUpdatedAt);
-                          rollbackOk = secondAttempt === "deleted";
-                        }
-                      } catch (reconcileErr) {
-                        console.error("[VaultR Passkey] Failed to reconcile cancelled passkey delete:", reconcileErr);
+                    } catch (rollbackErr: any) {
+                      if (rollbackErr?.status === 404 || rollbackErr?.status === 409) {
+                        // Either the item was already removed (404), or the owner modified,
+                        // moved, trashed, or attached a file to it after creation (409).
+                        // Preserve the owner's intervening lifecycle decision.
+                        rollbackOk = true;
+                      } else {
+                        console.error("[VaultR Passkey] Failed to remove orphaned passkey after cancellation:", rollbackErr);
                       }
                     }
                   }
