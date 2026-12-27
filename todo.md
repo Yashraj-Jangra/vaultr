@@ -1,6 +1,14 @@
-## Current Session: Security Hardening Phases 1–6 & Edge Extension Store Icon Fix (2026-12-26) · Branch: `dev`
+## Current Session: Release Preparation `v0.2.15` (2026-12-27) · Branch: `dev`
 
 ### ✅ What Was Done
+- **Version Bump & Release Prep (`0.2.14` -> `0.2.15`, Android `versionCode 15`, iOS `buildNumber 15`)**:
+  - Synchronized `0.2.15` across `packages/core/src/version.ts` (`VAULTR_BUILD_NUMBER = "2026.12.27"`), `package.json`, `package-lock.json`, `packages/core/package.json`, `extension/package.json`, `extension/manifest.json`, `mobile/package.json`, `mobile/app.json`, `mobile/android/app/build.gradle`, and `README.md`.
+  - Added `v0.2.15` release highlights in `src/app/changelog/page.tsx` and rebuilt `extension/vaultr-extension.zip` (gitignored release artifact) with the updated `0.2.15` manifest and dark squircle icons.
+- **Sequential CodeRabbit-Reviewed Release Split (All 3 Batches Merged to `main`)**:
+  - **Batch 1 — PR `#107` (`a23608e`)**: Core domain/ReDoS hardening, Web/API callback & storage purge hardening, and Android autofill security. Closed `#25, #27, #28, #31–#34, #38, #39, #92–#97, #99`. Follow-ups: `#108`, `#109`.
+  - **Batch 2 — PR `#112` (`bb05ff6`)**: Admin/backend routes, atomic TLS-verified backups, transactional folder locks, conditional `expectedUpdatedAt` item writes, monotonic `updatedAt`/SSE digests, and Extension WebAuthn port/document-lifecycle & XSS hardening. Closed `#26, #29, #35, #37, #44–#50, #53, #90, #91, #98`. Follow-ups: `#123`, `#124`.
+  - **Batch 3 — PR `#130` (`5de1fd7`)**: KDF v2 (`vaultr-enc2`, 600k PBKDF2-SHA-256), non-extractable IndexedDB session `CryptoKey` stores, atomic staged vault/attachment rotation with durable `rot-cleanup:` records, self-serve Web TOTP 2FA & mobile 2FA hardening, consolidated EFF generator, and dark squircle extension icons. Closed `#30, #36, #40–#43, #51, #52`. Follow-up: `#131`.
+  - Merged `origin/main` (`5de1fd7`) cleanly back into `dev` prior to re-applying `v0.2.15`.
 - **Microsoft Edge Add-ons / Light-Theme Extension Icons Fixed**:
   - Replaced white-on-transparent `vaultr-lock-dark-transparent-{16,32,48,128}.png` with crisp dark `#09090b` rounded squircle badge icons (`vaultr-lock-dark-solid-{16,32,48,128}.png`) in both `public/icons/` and `extension/icons/` so extension icons remain visible against Edge Add-ons' white background as well as light/dark browser toolbars and extension pages.
   - Updated `extension/manifest.json` (`icons` and `action.default_icon`) and `extension/src/popup/PasskeyApprovalScreen.tsx` to reference `icons/vaultr-lock-dark-solid-*.png`.
@@ -25,10 +33,11 @@
   - **CodeRabbit PR #105 Hardening (`8653fc3`, `7600e31`)**: Resolved all 29 initial findings and 8 follow-up review catches; verified `@vaultr/core` (`30/30` tests), Extension (`4/4` tests), root/mobile/extension `tsc --noEmit`, extension Webpack build, CodeQL, TruffleHog, and Dependency Review green.
 
 ### 🔜 What's Planned Next
-- Upload the rebuilt `extension/vaultr-extension.zip` and `extension/store-assets/edge-store-logo-300.png` (300×300 Store Logo) in Microsoft Edge Partner Center so the public Add-ons marketplace listing reflects the dark badge logo.
-- Remaining deferred backlog items (Phase 7): `#54`–`#58`, `#60`, `#61` (pre-existing ESLint cleanup across legacy files).
-- Review and merge open Dependabot dependency PRs targeting `dev` (`#64`–`#67`, `#69`, `#72`, `#74`–`#80`, `#82`–`#89`).
-- When ready, ask the user before bumping version (`0.2.14` -> `0.3.0`) and opening the `dev -> main` release PR (using `Closes #<num>` to auto-close resolved issues on merge).
+- Upload the rebuilt `extension/vaultr-extension.zip` (`v0.2.15`) and `extension/store-assets/edge-store-logo-300.png` (300×300 Store Logo) in Microsoft Edge Partner Center so the public Add-ons marketplace listing reflects the dark badge logo.
+- Note for production rollout: upgrade all server instances atomically to `v0.2.15` rather than mixing `v0.2.14` and `v0.2.15` instances during credential rotation.
+- Remaining open backlog & follow-up issues: `#54`–`#61` (incl. `#61` ESLint cleanup), `#108` (durable S3 cleanup outbox & rotation delete races), `#109` (Android legacy unowned pending passkey prompt), `#123` (system truncate writer fence), `#124` (Zod validation migration), and `#131` (mobile self-serve TOTP 2FA enrollment UI).
+- Review and triage open Dependabot PRs targeting `dev` (`#110`, `#111`, and any newly opened grouped PRs).
+- Merge the final `v0.2.15` `dev -> main` release PR once checks pass and optionally tag `v0.2.15` on `main`.
 
 ---
 
