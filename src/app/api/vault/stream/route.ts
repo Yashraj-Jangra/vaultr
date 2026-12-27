@@ -17,7 +17,7 @@ import { NextRequest } from "next/server";
 import { verifyUserToken } from "@/lib/auth/verifyUser";
 import { db } from "@/db";
 import { vaultItems } from "@/db/schema";
-import { eq, max, count } from "drizzle-orm";
+import { eq, max, count, sql } from "drizzle-orm";
 
 const POLL_INTERVAL_MS = 3_000;
 const PING_INTERVAL_MS = 25_000;
@@ -39,6 +39,7 @@ export async function GET(req: NextRequest) {
         latestUpdate: max(vaultItems.updatedAt),
         latestCreate: max(vaultItems.createdAt),
         totalCount: count(),
+        rowDigest: sql<string>`md5(COALESCE(string_agg(${vaultItems.id}::text || ':' || COALESCE(extract(epoch from ${vaultItems.updatedAt})::text, '0') || ':' || COALESCE(extract(epoch from ${vaultItems.deletedAt})::text, ''), ',' ORDER BY ${vaultItems.id}), ''))`,
       })
       .from(vaultItems)
       .where(eq(vaultItems.userId, user.id));
@@ -46,10 +47,11 @@ export async function GET(req: NextRequest) {
     const upd = result?.latestUpdate ? new Date(result.latestUpdate).getTime() : 0;
     const crt = result?.latestCreate ? new Date(result.latestCreate).getTime() : 0;
     const cnt = Number(result?.totalCount ?? 0);
-    return `${upd}:${crt}:${cnt}`;
+    const digest = result?.rowDigest ?? "";
+    return `${upd}:${crt}:${cnt}:${digest}`;
   }
 
-  let lastSignature = await fetchVaultSignature().catch(() => "0:0:0");
+  let lastSignature = await fetchVaultSignature().catch(() => "0:0:0:");
 
   const stream = new ReadableStream({
     async start(controller) {

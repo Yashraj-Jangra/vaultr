@@ -380,7 +380,10 @@ export async function POST(req: NextRequest) {
       for (const item of combinedItems) {
         await tx
           .update(vaultItems)
-          .set({ encryptedBlob: item.encryptedBlob, updatedAt: commitTime })
+          .set({
+            encryptedBlob: item.encryptedBlob,
+            updatedAt: sql`GREATEST(NOW(), COALESCE(${vaultItems.updatedAt}, to_timestamp(0)) + interval '1 millisecond')`,
+          })
           .where(and(eq(vaultItems.id, item.id), eq(vaultItems.userId, user.id)));
         committedItemsCount++;
       }

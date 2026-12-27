@@ -176,6 +176,14 @@
       const timeout = setTimeout(() => {
         if (signal) signal.removeEventListener("abort", abortHandler);
         window.removeEventListener("message", listener);
+        window.postMessage(
+          {
+            source: "VAULTR_WEBAUTHN_PAGE",
+            action: "ABORT",
+            reqId,
+          },
+          "*"
+        );
         resolve({ handled: false, timeout: true });
       }, safeTimeout);
 

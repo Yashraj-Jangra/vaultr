@@ -28,7 +28,11 @@ export class VaultrApiClient {
     this.fetchImpl = typeof fn === "function" ? fn.bind(globalThis) : fn;
   }
 
-  private async request<T>(path: string, init: RequestInit = {}): Promise<T> {
+  private async request<T>(
+    path: string,
+    init: RequestInit = {},
+    onResponse?: (res: Response) => void
+  ): Promise<T> {
     const headers = new Headers(init.headers || {});
     if (!headers.has("Content-Type") && init.body) {
       headers.set("Content-Type", "application/json");
@@ -75,6 +79,7 @@ export class VaultrApiClient {
       throw err;
     }
 
+    onResponse?.(res);
     return res.json() as Promise<T>;
   }
 
@@ -99,15 +104,61 @@ export class VaultrApiClient {
     };
   }
 
-  /** Update an existing vault item by ID. */
-  async updateItem(id: string, patch: Partial<VaultItem>): Promise<VaultItem> {
-    const data = await this.request<{ item: VaultItem }>(`/api/vault/items/${id}`, {
-      method: "PATCH",
-      body: JSON.stringify(patch),
-    });
+  /** Create a new vault item, returning server capability metadata alongside the item. */
+  async createItemWithMeta(
+    payload: NewVaultItemPayload
+  ): Promise<{ item: VaultItem; supportsConditionalWrite: boolean }> {
+    let supportsConditionalWrite = false;
+    const data = await this.request<{ item: VaultItem }>(
+      "/api/vault/items",
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      },
+      (res) => {
+        supportsConditionalWrite = res.headers.get("x-vaultr-conditional-write") === "1";
+      }
+    );
     return {
-      ...data.item,
-      isPasskey: Boolean((data.item as any).isPasskey || data.item.tags?.includes("passkey")),
+      item: {
+        ...data.item,
+        isPasskey: Boolean((data.item as any).isPasskey || data.item.tags?.includes("passkey")),
+      },
+      supportsConditionalWrite,
+    };
+  }
+
+  /** Update an existing vault item by ID. */
+  async updateItem(
+    id: string,
+    patch: Partial<VaultItem> & { expectedUpdatedAt?: string }
+  ): Promise<VaultItem> {
+    const { item } = await this.updateItemWithMeta(id, patch);
+    return item;
+  }
+
+  /** Update an existing vault item, returning server capability metadata alongside the item. */
+  async updateItemWithMeta(
+    id: string,
+    patch: Partial<VaultItem> & { expectedUpdatedAt?: string }
+  ): Promise<{ item: VaultItem; supportsConditionalWrite: boolean }> {
+    let supportsConditionalWrite = false;
+    const data = await this.request<{ item: VaultItem }>(
+      `/api/vault/items/${id}`,
+      {
+        method: "PATCH",
+        body: JSON.stringify(patch),
+      },
+      (res) => {
+        supportsConditionalWrite = res.headers.get("x-vaultr-conditional-write") === "1";
+      }
+    );
+    return {
+      item: {
+        ...data.item,
+        isPasskey: Boolean((data.item as any).isPasskey || data.item.tags?.includes("passkey")),
+      },
+      supportsConditionalWrite,
     };
   }
 
@@ -119,8 +170,18 @@ export class VaultrApiClient {
   }
 
   /** Hard delete (permanently remove) a vault item. */
-  async hardDeleteItem(id: string): Promise<void> {
-    await this.request<{ success: boolean }>(`/api/vault/items/${id}?permanent=true`, {
+  async hardDeleteItem(
+    id: string,
+    options?: { expectedUpdatedAt?: string }
+  ): Promise<void> {
+    const params = new URLSearchParams({ permanent: "true" });
+    if (options && options.expectedUpdatedAt !== undefined) {
+      if (typeof options.expectedUpdatedAt !== "string" || !options.expectedUpdatedAt.trim()) {
+        throw new Error("expectedUpdatedAt must be a non-empty ISO timestamp.");
+      }
+      params.set("expectedUpdatedAt", options.expectedUpdatedAt.trim());
+    }
+    await this.request<{ success: boolean }>(`/api/vault/items/${id}?${params.toString()}`, {
       method: "DELETE",
     });
   }

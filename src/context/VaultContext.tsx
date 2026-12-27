@@ -80,8 +80,8 @@ export interface VaultContextValue {
   emptyTrash: () => Promise<number>;
   /** Add a folder (and its ancestors) to custom persisted folders list. Returns canonical path. */
   addCustomFolder: (folderPath: string) => Promise<string>;
-  /** Rename a folder across all items that have it. */
-  renameFolder: (from: string, to: string) => Promise<void>;
+  /** Rename a folder across all items that have it. Returns canonical destination path. */
+  renameFolder: (from: string, to: string) => Promise<string>;
   /** Delete a folder — move items to uncategorized (default) or trash. */
   deleteFolder: (name: string, disposition?: "uncategorize" | "trash") => Promise<void>;
   /** Re-fetch items from server */
@@ -170,6 +170,7 @@ export function VaultProvider({ children }: { children: React.ReactNode }) {
   kdfStateRef.current = kdfState;
 
   const sseRef = useRef<EventSource | null>(null);
+  const CUSTOM_FOLDERS_KEY = user?.id ? `vaultr_custom_folders_${user.id}` : null;
 
   useEffect(() => {
     const uid = user?.id ?? null;
@@ -272,10 +273,47 @@ export function VaultProvider({ children }: { children: React.ReactNode }) {
 
   const lastFetchTimeRef = useRef(0);
   const fetchingRef = useRef(false);
+  const fetchSeqRef = useRef(0);
+  const lastCommittedFetchSeqRef = useRef(0);
+  const folderOpSeqRef = useRef(0);
+  const folderOpChainRef = useRef<Promise<unknown>>(Promise.resolve());
   const itemsRef = useRef<VaultItem[]>([]);
   useEffect(() => {
     itemsRef.current = items;
   }, [items]);
+
+  const FOLDER_OP_TIMEOUT_MS = 15_000;
+
+  const enqueueFolderOp = useCallback(<T,>(
+    uid: string,
+    op: (signal: AbortSignal) => Promise<T>
+  ): Promise<T> => {
+    const authSignal = getVaultAuthSignal(uid);
+    if (!authSignal || authSignal.aborted) {
+      return Promise.reject(new DOMException("Auth session changed.", "AbortError"));
+    }
+    const invoke = async () => {
+      if (authSignal.aborted) {
+        throw new DOMException("Auth session changed.", "AbortError");
+      }
+      const controller = new AbortController();
+      const onAuthAbort = () => controller.abort();
+      authSignal.addEventListener("abort", onAuthAbort, { once: true });
+      const timer = setTimeout(() => controller.abort(), FOLDER_OP_TIMEOUT_MS);
+      try {
+        return await op(controller.signal);
+      } finally {
+        clearTimeout(timer);
+        authSignal.removeEventListener("abort", onAuthAbort);
+      }
+    };
+    const run = folderOpChainRef.current.then(invoke, invoke);
+    folderOpChainRef.current = run.then(
+      () => undefined,
+      () => undefined
+    );
+    return run;
+  }, []);
 
   // ── Fetch vault items from REST API
   const fetchItems = useCallback(async (force = false): Promise<VaultItem[]> => {
@@ -284,10 +322,19 @@ export function VaultProvider({ children }: { children: React.ReactNode }) {
     if (!force && (fetchingRef.current || now - lastFetchTimeRef.current < 1000)) {
       return itemsRef.current;
     }
+    const reqId = ++fetchSeqRef.current;
+    const folderSeq = folderOpSeqRef.current;
     fetchingRef.current = true;
     lastFetchTimeRef.current = now;
     try {
       const data = await apiFetch("/api/vault/items");
+      // Only discard this snapshot if a newer fetch already succeeded and committed
+      // (or effect cleanup invalidated the session), so a failed newer fetch cannot
+      // leave the vault empty.
+      if (reqId < lastCommittedFetchSeqRef.current) {
+        return itemsRef.current;
+      }
+      lastCommittedFetchSeqRef.current = reqId;
       const list: VaultItem[] = (data.items ?? [])
         .map(rowToItem)
         .sort((a: VaultItem, b: VaultItem) =>
@@ -299,6 +346,9 @@ export function VaultProvider({ children }: { children: React.ReactNode }) {
       // Sync server folders (including custom empty folders)
       try {
         const folderData = await apiFetch("/api/vault/folders");
+        if (reqId < lastCommittedFetchSeqRef.current || folderSeq !== folderOpSeqRef.current) {
+          return list;
+        }
         if (folderData && Array.isArray(folderData.folders)) {
           const serverFolders = folderData.folders
             .map((f: any) => (typeof f === "string" ? f : f?.name || f?.path || ""))
@@ -317,10 +367,12 @@ export function VaultProvider({ children }: { children: React.ReactNode }) {
       console.error("[VaultContext] fetchItems error", err);
       return itemsRef.current;
     } finally {
-      fetchingRef.current = false;
-      setIsLoading(false);
+      if (reqId === fetchSeqRef.current) {
+        fetchingRef.current = false;
+        setIsLoading(false);
+      }
     }
-  }, [user?.id]);
+  }, [user?.id, CUSTOM_FOLDERS_KEY]);
 
   // ── Subscribe to SSE for real-time updates
   useEffect(() => {
@@ -329,8 +381,8 @@ export function VaultProvider({ children }: { children: React.ReactNode }) {
       return;
     }
 
-    // Initial fetch
-    fetchItems();
+    // Initial fetch (forced so a superseded in-flight fetch during user switch cannot stall loading)
+    fetchItems(true);
 
     // SSE stream with turnover resilience
     let es: EventSource | null = null;
@@ -362,6 +414,8 @@ export function VaultProvider({ children }: { children: React.ReactNode }) {
     connectSSE();
 
     return () => {
+      const invalidatedSeq = ++fetchSeqRef.current;
+      lastCommittedFetchSeqRef.current = invalidatedSeq;
       if (reconnectTimer) clearTimeout(reconnectTimer);
       es?.close();
       sseRef.current = null;
@@ -746,7 +800,6 @@ export function VaultProvider({ children }: { children: React.ReactNode }) {
   }, [user, batchAction, fetchItems]);
 
   // ── Custom / empty folders state (persisted per user)
-  const CUSTOM_FOLDERS_KEY = user?.id ? `vaultr_custom_folders_${user.id}` : null;
   const [customFolders, setCustomFolders] = useState<string[]>(() => {
     if (typeof window === "undefined" || !user?.id) return [];
     try {
@@ -776,98 +829,129 @@ export function VaultProvider({ children }: { children: React.ReactNode }) {
 
   const addCustomFolder = useCallback(async (folderPath: string): Promise<string> => {
     const trimmed = folderPath.trim();
-    if (!trimmed) return "";
+    const uid = user?.id;
+    if (!trimmed || !uid) return "";
 
-    const res = await apiFetch("/api/vault/folders", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ name: trimmed }),
-    });
+    return enqueueFolderOp(uid, async (signal) => {
+      folderOpSeqRef.current += 1;
+      const res = await apiFetch("/api/vault/folders", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name: trimmed }),
+        signal,
+      });
+      if (signal.aborted) {
+        throw new DOMException("Auth session changed.", "AbortError");
+      }
 
-    const canonicalFolder =
-      typeof res?.folder === "string" && res.folder.trim()
-        ? res.folder.trim()
-        : trimmed.split("/").map((s) => s.trim()).filter(Boolean).join("/");
+      const canonicalFolder =
+        typeof res?.folder === "string" && res.folder.trim()
+          ? res.folder.trim()
+          : trimmed.split("/").map((s) => s.trim()).filter(Boolean).join("/");
 
-    setCustomFolders((prev) => {
-      let next: string[];
-      if (Array.isArray(res?.customFolders)) {
-        next = toUniqueSortedFolders(res.customFolders);
-      } else {
+      setCustomFolders((prev) => {
+        if (signal.aborted) return prev;
         const set = new Set<string>(prev);
+        if (Array.isArray(res?.customFolders)) {
+          for (const f of toUniqueSortedFolders(res.customFolders)) {
+            set.add(f);
+          }
+        }
         const segs = canonicalFolder.split("/").filter(Boolean);
         for (let i = 1; i <= segs.length; i++) {
           set.add(segs.slice(0, i).join("/"));
         }
-        next = Array.from(set).sort();
-      }
-      if (CUSTOM_FOLDERS_KEY) {
-        try { localStorage.setItem(CUSTOM_FOLDERS_KEY, JSON.stringify(next)); }
-        catch { /* ignore */ }
-      }
-      return next;
+        const next = Array.from(set).sort();
+        if (CUSTOM_FOLDERS_KEY) {
+          try { localStorage.setItem(CUSTOM_FOLDERS_KEY, JSON.stringify(next)); }
+          catch { /* ignore */ }
+        }
+        return next;
+      });
+
+      return canonicalFolder;
     });
+  }, [user?.id, CUSTOM_FOLDERS_KEY, enqueueFolderOp]);
 
-    return canonicalFolder;
-  }, [CUSTOM_FOLDERS_KEY]);
-
-  const renameFolder = useCallback(async (from: string, to: string) => {
-    if (!user?.id) return;
+  const renameFolder = useCallback(async (from: string, to: string): Promise<string> => {
     const normTo = to.split("/").map((s) => s.trim()).filter(Boolean).join("/");
-    if (!from || !normTo || from === normTo) return;
+    const uid = user?.id;
+    if (!uid || !from || !normTo || from === normTo) return normTo;
 
-    const res = await apiFetch("/api/vault/folders", {
-      method: "PATCH",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ from, to: normTo }),
-    });
+    return enqueueFolderOp(uid, async (signal) => {
+      folderOpSeqRef.current += 1;
+      const res = await apiFetch("/api/vault/folders", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ from, to: normTo }),
+        signal,
+      });
+      if (signal.aborted) {
+        throw new DOMException("Auth session changed.", "AbortError");
+      }
 
-    // Update customFolders from canonical server list when returned, or preserve raw source matching
-    setCustomFolders((prev) => {
-      let unique: string[];
-      if (Array.isArray(res?.customFolders)) {
-        unique = toUniqueSortedFolders(res.customFolders);
-      } else {
+      const canonicalTo =
+        typeof res?.to === "string" && res.to.trim() ? res.to.trim() : normTo;
+
+      // Preserve locally retained imported folders while applying the rename and server list.
+      setCustomFolders((prev) => {
+        if (signal.aborted) return prev;
         const fromPrefix = `${from}/`;
-        const next = prev.map((f) => {
-          if (f === from) return normTo;
-          if (f.startsWith(fromPrefix)) return `${normTo}/${f.slice(fromPrefix.length)}`;
+        const renamedLocal = prev.map((f) => {
+          if (f === from) return canonicalTo;
+          if (f.startsWith(fromPrefix)) return `${canonicalTo}/${f.slice(fromPrefix.length)}`;
           return f;
         });
-        unique = Array.from(new Set<string>(next)).sort();
-      }
-      if (CUSTOM_FOLDERS_KEY) {
-        try { localStorage.setItem(CUSTOM_FOLDERS_KEY, JSON.stringify(unique)); }
-        catch { /* ignore */ }
-      }
-      return unique;
-    });
+        const merged = Array.isArray(res?.customFolders)
+          ? [...renamedLocal, ...toUniqueSortedFolders(res.customFolders)]
+          : renamedLocal;
+        const unique = Array.from(new Set<string>(merged)).sort();
+        if (CUSTOM_FOLDERS_KEY) {
+          try { localStorage.setItem(CUSTOM_FOLDERS_KEY, JSON.stringify(unique)); }
+          catch { /* ignore */ }
+        }
+        return unique;
+      });
 
-    fetchItems();
-  }, [user, fetchItems, CUSTOM_FOLDERS_KEY]);
+      fetchItems(true);
+      return canonicalTo;
+    });
+  }, [user?.id, fetchItems, CUSTOM_FOLDERS_KEY, enqueueFolderOp]);
 
   const deleteFolder = useCallback(async (name: string, disposition: "uncategorize" | "trash" = "uncategorize") => {
-    if (!user?.id) return;
-    const res = await apiFetch("/api/vault/folders", {
-      method: "DELETE",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ name, disposition }),
-    });
+    const uid = user?.id;
+    if (!uid) return;
 
-    // Remove folder and all its subfolders from customFolders
-    setCustomFolders((prev) => {
-      const next = Array.isArray(res?.customFolders)
-        ? toUniqueSortedFolders(res.customFolders)
-        : prev.filter((f) => f !== name && !f.startsWith(`${name}/`));
-      if (CUSTOM_FOLDERS_KEY) {
-        try { localStorage.setItem(CUSTOM_FOLDERS_KEY, JSON.stringify(next)); }
-        catch { /* ignore */ }
+    return enqueueFolderOp(uid, async (signal) => {
+      folderOpSeqRef.current += 1;
+      const res = await apiFetch("/api/vault/folders", {
+        method: "DELETE",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name, disposition }),
+        signal,
+      });
+      if (signal.aborted) {
+        throw new DOMException("Auth session changed.", "AbortError");
       }
-      return next;
-    });
 
-    fetchItems();
-  }, [user, fetchItems, CUSTOM_FOLDERS_KEY]);
+      // Remove deleted folder/subfolders while preserving unrelated locally retained folders.
+      setCustomFolders((prev) => {
+        if (signal.aborted) return prev;
+        const filteredLocal = prev.filter((f) => f !== name && !f.startsWith(`${name}/`));
+        const merged = Array.isArray(res?.customFolders)
+          ? [...filteredLocal, ...toUniqueSortedFolders(res.customFolders)]
+          : filteredLocal;
+        const next = Array.from(new Set<string>(merged)).sort();
+        if (CUSTOM_FOLDERS_KEY) {
+          try { localStorage.setItem(CUSTOM_FOLDERS_KEY, JSON.stringify(next)); }
+          catch { /* ignore */ }
+        }
+        return next;
+      });
+
+      fetchItems(true);
+    });
+  }, [user?.id, fetchItems, CUSTOM_FOLDERS_KEY, enqueueFolderOp]);
 
   const decryptItem = useCallback(async (blob: string): Promise<string> => {
     if (!cryptoKey) throw new Error("Vault is locked");
