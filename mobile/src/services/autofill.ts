@@ -81,7 +81,7 @@ export function openAutofillSettings(): void {
   if (Platform.OS !== "android" || !VaultrAutofillModule) return;
   try {
     VaultrAutofillModule.openSettings();
-  } catch {}
+  } catch { }
 }
 
 /** Open Android Settings screen to configure Credential Manager / Passkeys provider (Android 14+). */
@@ -103,15 +103,19 @@ export function openAccessibilitySettings(): void {
   if (Platform.OS !== "android" || !VaultrAutofillModule) return;
   try {
     VaultrAutofillModule.openAccessibilitySettings();
-  } catch {}
+  } catch { }
 }
 
 /** Sync decrypted credentials with Android Autofill Service native store. */
-export async function syncAutofillCredentials(logins: AutofillDataset[], timeoutMinutes: number = 5): Promise<void> {
+export async function syncAutofillCredentials(
+  logins: AutofillDataset[],
+  timeoutMinutes: number = 5,
+  ownerUserId: string = ""
+): Promise<void> {
   if (Platform.OS !== "android" || !VaultrAutofillModule) return;
   try {
     const jsonString = JSON.stringify(logins);
-    const count = await VaultrAutofillModule.syncCredentials(jsonString, timeoutMinutes);
+    const count = await VaultrAutofillModule.syncCredentials(jsonString, timeoutMinutes, ownerUserId);
     console.log(`[Android Autofill] Indexed ${count} credentials into native store (timeout: ${timeoutMinutes}m).`);
   } catch (err) {
     console.error("[Android Autofill] Failed to sync credentials to native store:", err);
@@ -133,7 +137,7 @@ export async function lockAutofillSession(): Promise<void> {
   if (Platform.OS !== "android" || !VaultrAutofillModule?.lockSession) return;
   try {
     await VaultrAutofillModule.lockSession();
-  } catch {}
+  } catch { }
 }
 
 /** Copy sensitive value with Android EXTRA_IS_SENSITIVE flag and background AlarmManager auto-clear. */
@@ -147,14 +151,16 @@ export async function copySensitiveClipboardNative(value: string, clearSeconds: 
   }
 }
 
-/** Clear all cached credentials from native store on vault lock or logout. */
-export async function clearAutofillCredentials(): Promise<void> {
-  if (Platform.OS !== "android" || !VaultrAutofillModule) return;
+/** Clear all cached credentials from native store on vault lock or logout. Returns false if clearing failed. */
+export async function clearAutofillCredentials(): Promise<boolean> {
+  if (Platform.OS !== "android" || !VaultrAutofillModule) return true;
   try {
     await VaultrAutofillModule.clearCredentials();
     console.log("[Android Autofill] Cleared credentials from native store.");
+    return true;
   } catch (err) {
     console.error("[Android Autofill] Failed to clear credentials:", err);
+    return false;
   }
 }
 
@@ -179,10 +185,10 @@ export async function isAutofillUnlockPending(): Promise<boolean> {
 }
 
 /** Fetch passkeys created via Android Credential Manager that are awaiting vault encryption & cloud sync. */
-export async function getPendingPasskeys(): Promise<AutofillDataset[]> {
+export async function getPendingPasskeys(ownerUserId: string = ""): Promise<AutofillDataset[]> {
   if (Platform.OS !== "android" || !VaultrAutofillModule?.getPendingPasskeys) return [];
   try {
-    return await VaultrAutofillModule.getPendingPasskeys();
+    return await VaultrAutofillModule.getPendingPasskeys(ownerUserId);
   } catch (err) {
     console.warn("[Autofill] Failed to get pending passkeys:", err);
     return [];
@@ -190,10 +196,10 @@ export async function getPendingPasskeys(): Promise<AutofillDataset[]> {
 }
 
 /** Acknowledge that pending passkeys have been successfully encrypted and saved to the vault. */
-export async function acknowledgePendingPasskeys(ids: string[]): Promise<boolean> {
+export async function acknowledgePendingPasskeys(ids: string[], ownerUserId: string = ""): Promise<boolean> {
   if (Platform.OS !== "android" || !VaultrAutofillModule?.acknowledgePendingPasskeys || ids.length === 0) return true;
   try {
-    return await VaultrAutofillModule.acknowledgePendingPasskeys(ids);
+    return await VaultrAutofillModule.acknowledgePendingPasskeys(ids, ownerUserId);
   } catch (err) {
     console.warn("[Autofill] Failed to acknowledge pending passkeys:", err);
     return false;
@@ -201,10 +207,10 @@ export async function acknowledgePendingPasskeys(ids: string[]): Promise<boolean
 }
 
 /** Fetch logins captured via Android Autofill SaveInfo awaiting vault encryption & cloud sync. */
-export async function getPendingLogins(): Promise<AutofillDataset[]> {
+export async function getPendingLogins(ownerUserId: string = ""): Promise<AutofillDataset[]> {
   if (Platform.OS !== "android" || !VaultrAutofillModule?.getPendingLogins) return [];
   try {
-    return await VaultrAutofillModule.getPendingLogins();
+    return await VaultrAutofillModule.getPendingLogins(ownerUserId);
   } catch (err) {
     console.warn("[Autofill] Failed to get pending logins:", err);
     return [];
@@ -212,10 +218,10 @@ export async function getPendingLogins(): Promise<AutofillDataset[]> {
 }
 
 /** Acknowledge that pending logins have been successfully encrypted and saved to the vault. */
-export async function acknowledgePendingLogins(ids: string[]): Promise<boolean> {
+export async function acknowledgePendingLogins(ids: string[], ownerUserId: string = ""): Promise<boolean> {
   if (Platform.OS !== "android" || !VaultrAutofillModule?.acknowledgePendingLogins || ids.length === 0) return true;
   try {
-    return await VaultrAutofillModule.acknowledgePendingLogins(ids);
+    return await VaultrAutofillModule.acknowledgePendingLogins(ids, ownerUserId);
   } catch (err) {
     console.warn("[Autofill] Failed to acknowledge pending logins:", err);
     return false;
@@ -248,12 +254,26 @@ export async function generateNativePasskey(
   }
 }
 
+const AUTOFILL_HANDOFF_GRACE_MS = 5000;
+let autofillHandoffSuppressUntil = 0;
+
+/** Consume one-shot suppression if MainActivity just backgrounded to hand off to AutofillSearchActivity. */
+export async function isAutofillHandoffActive(): Promise<boolean> {
+  if (Date.now() <= autofillHandoffSuppressUntil) {
+    autofillHandoffSuppressUntil = 0;
+    return true;
+  }
+  return isAutofillUnlockPending();
+}
+
 /** Finish the autofill unlock sequence, return to the autofill search sheet, and minimize Vaultr. */
 export async function finishAutofillUnlock(): Promise<void> {
   if (Platform.OS !== "android" || !VaultrAutofillModule?.finishAutofillUnlock) return;
+  autofillHandoffSuppressUntil = Date.now() + AUTOFILL_HANDOFF_GRACE_MS;
   try {
     await VaultrAutofillModule.finishAutofillUnlock();
   } catch (err) {
+    autofillHandoffSuppressUntil = 0;
     console.warn("[Autofill] Failed to finish autofill unlock:", err);
   }
 }

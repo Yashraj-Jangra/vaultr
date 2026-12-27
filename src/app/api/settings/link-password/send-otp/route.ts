@@ -30,18 +30,19 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const ipRl = rateLimit(`link_password_send_otp:ip:${clientIp}`, {
-      limit: RATE_LIMIT_OPTIONS.limit * 2,
-      windowMs: RATE_LIMIT_OPTIONS.windowMs,
-    });
-    const headers = getRateLimitHeaders(userRl);
-
-    if (!ipRl.success) {
-      return NextResponse.json(
-        { error: "Too many OTP requests. Please wait a few minutes before trying again." },
-        { status: 429, headers: getRateLimitHeaders(ipRl) }
-      );
+    if (clientIp) {
+      const ipRl = rateLimit(`link_password_send_otp:ip:${clientIp}`, {
+        limit: RATE_LIMIT_OPTIONS.limit * 2,
+        windowMs: RATE_LIMIT_OPTIONS.windowMs,
+      });
+      if (!ipRl.success) {
+        return NextResponse.json(
+          { error: "Too many OTP requests. Please wait a few minutes before trying again." },
+          { status: 429, headers: getRateLimitHeaders(ipRl) }
+        );
+      }
     }
+    const headers = getRateLimitHeaders(userRl);
 
     const otp = await generateAndStoreOtp(user.id);
 

@@ -399,6 +399,11 @@ export function Sidebar({ mobileOpen, onClose }: SidebarProps) {
   const activeType   = searchParams.get("type");
   const activeTag    = searchParams.get("tag");
 
+  const folderNavGenRef = useRef(0);
+  useEffect(() => {
+    folderNavGenRef.current += 1;
+  }, [pathname, activeFolder, activeFilter, activeType, activeTag]);
+
   const liveItems  = items.filter(i => !i.deletedAt);
   const trashCount = items.filter(i => !!i.deletedAt).length;
   const favCount   = liveItems.filter(i => i.favorite).length;
@@ -520,8 +525,10 @@ export function Sidebar({ mobileOpen, onClose }: SidebarProps) {
 
   const handleCreateChild = async (parentPath: string, childName: string) => {
     const newPath = `${parentPath}/${childName}`;
+    const gen = folderNavGenRef.current;
     try {
       await addCustomFolder(newPath);
+      if (folderNavGenRef.current !== gen) return;
       // Expand the parent so the child is immediately visible
       if (collapsedFolderNodes.has(parentPath)) toggleFolderNode(parentPath);
       router.push(`/vault?folder=${encodeURIComponent(newPath)}`);
@@ -531,9 +538,11 @@ export function Sidebar({ mobileOpen, onClose }: SidebarProps) {
   };
 
   const handleCreateRoot = async (name: string) => {
+    const gen = folderNavGenRef.current;
     try {
       await addCustomFolder(name);
       setCreatingRootFolder(false);
+      if (folderNavGenRef.current !== gen) return;
       router.push(`/vault?folder=${encodeURIComponent(name)}`);
     } catch {
       // Keep root folder input open if creation failed
@@ -719,7 +728,10 @@ export function Sidebar({ mobileOpen, onClose }: SidebarProps) {
                 <InlineInput
                   placeholder="folder name"
                   onConfirm={handleCreateRoot}
-                  onCancel={() => setCreatingRootFolder(false)}
+                  onCancel={() => {
+                    folderNavGenRef.current += 1;
+                    setCreatingRootFolder(false);
+                  }}
                   indent={0}
                   icon={<FolderPlus className="w-3.5 h-3.5 text-neutral-500" />}
                 />

@@ -74,11 +74,14 @@ function rewriteAvatarUrl(url: string | null | undefined): string | null {
   if (trimmed.startsWith("/api/avatars/")) return trimmed;
 
   try {
-    const parsed = trimmed.startsWith("/")
+    const isRelative =
+      trimmed.startsWith("/") ||
+      trimmed.startsWith("./") ||
+      trimmed.startsWith("../");
+    const parsed = isRelative
       ? new URL(trimmed, "https://vaultr.local")
       : new URL(trimmed);
 
-    const isRelative = trimmed.startsWith("/");
     if (!isRelative && parsed.protocol === "https:" && isHostnameOrSubdomain(parsed.hostname, "googleusercontent.com")) {
       return parsed.href;
     }
@@ -97,7 +100,7 @@ function rewriteAvatarUrl(url: string | null | undefined): string | null {
     }
 
     if (isRelative) {
-      return trimmed;
+      return parsed.pathname;
     }
 
     if (parsed.protocol === "https:" || parsed.protocol === "http:") {
