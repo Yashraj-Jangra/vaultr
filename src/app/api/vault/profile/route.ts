@@ -7,6 +7,12 @@ import { account, userProfiles, vaultAttachments, vaultItems } from "@/db/schema
 import { eq, and, isNull, sql, sum } from "drizzle-orm";
 import { toPublicUrl } from "@/lib/storage";
 import { VAULTR_KDF_ITERATIONS_V1 } from "@vaultr/core";
+import { z } from "zod";
+
+const ProfileOptionsSchema = z.object({
+  expectedUserId: z.string().min(1).optional(),
+  initializeOnly: z.boolean().optional(),
+});
 
 export async function GET(req: NextRequest) {
   try {
@@ -83,6 +89,17 @@ export async function POST(req: NextRequest) {
   try {
     const user = await verifyUserToken(req);
     const body = await req.json();
+    const parsedOpts = ProfileOptionsSchema.safeParse({
+      expectedUserId: body?.expectedUserId,
+      initializeOnly: body?.initializeOnly,
+    });
+    if (!parsedOpts.success) {
+      return NextResponse.json(
+        { error: "Invalid profile update options", details: parsedOpts.error.flatten().fieldErrors },
+        { status: 400 }
+      );
+    }
+
     const {
       firstName,
       lastName,
@@ -96,9 +113,8 @@ export async function POST(req: NextRequest) {
       autoLockMinutes,
       kdfIterations,
       kdfSalt,
-      expectedUserId,
-      initializeOnly,
     } = body;
+    const { expectedUserId, initializeOnly } = parsedOpts.data;
 
     if (expectedUserId !== undefined && expectedUserId !== user.id) {
       return NextResponse.json(

@@ -331,26 +331,41 @@ export class VaultrApiClient {
       }
     };
 
+    const runCommit = async (bodyPayload: Record<string, unknown>) => {
+      try {
+        return await this.request<{
+          success: boolean;
+          count: number;
+          attachmentsUpdated?: number;
+          lastPasswordChangedAt?: string;
+        }>("/api/vault/items/reencrypt", {
+          method: "POST",
+          signal,
+          body: JSON.stringify(bodyPayload),
+        });
+      } catch (err) {
+        if (signal?.aborted || (err as { name?: string })?.name === "AbortError") {
+          const unknownErr = new Error(
+            "Password rotation was interrupted after submission. Checking server state is required before retrying."
+          );
+          (unknownErr as { commitOutcomeUnknown?: boolean }).commitOutcomeUnknown = true;
+          throw unknownErr;
+        }
+        throw err;
+      }
+    };
+
     assertNotAborted();
 
     // Single-request fast path when item count fits cleanly in one batch
     if (items.length <= CHUNK_SIZE) {
-      return this.request<{
-        success: boolean;
-        count: number;
-        attachmentsUpdated?: number;
-        lastPasswordChangedAt?: string;
-      }>("/api/vault/items/reencrypt", {
-        method: "POST",
-        signal,
-        body: JSON.stringify({
-          action: "commit",
-          ...(rotationId ? { rotationId } : {}),
-          items,
-          stagedAttachmentTokens,
-          kdfIterations,
-          kdfSalt,
-        }),
+      return runCommit({
+        action: "commit",
+        ...(rotationId ? { rotationId } : {}),
+        items,
+        stagedAttachmentTokens,
+        kdfIterations,
+        kdfSalt,
       });
     }
 
@@ -375,24 +390,15 @@ export class VaultrApiClient {
     }
 
     assertNotAborted();
-    return this.request<{
-      success: boolean;
-      count: number;
-      attachmentsUpdated?: number;
-      lastPasswordChangedAt?: string;
-    }>("/api/vault/items/reencrypt", {
-      method: "POST",
-      signal,
-      body: JSON.stringify({
-        action: "commit",
-        rotationId: effectiveRotationId,
-        items: [],
-        expectedBatches: totalBatches,
-        expectedItemCount: items.length,
-        stagedAttachmentTokens,
-        kdfIterations,
-        kdfSalt,
-      }),
+    return runCommit({
+      action: "commit",
+      rotationId: effectiveRotationId,
+      items: [],
+      expectedBatches: totalBatches,
+      expectedItemCount: items.length,
+      stagedAttachmentTokens,
+      kdfIterations,
+      kdfSalt,
     });
   }
 

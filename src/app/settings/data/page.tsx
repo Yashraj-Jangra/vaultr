@@ -295,8 +295,20 @@ export default function DataSettingsPage() {
       const parsed = JSON.parse(jsonStr);
       if (!Array.isArray(parsed.items)) throw new Error("Invalid export file format.");
 
-      // Support both portable v2 (`payload` re-encrypted for active vault) and legacy v1 (`encryptedBlob`)
+      // Support both portable v2 (`payload` re-encrypted for active vault) and legacy v1 (`encryptedBlob`).
+      // For legacy v1 blobs, verify the active vault key can decrypt them before importing so a
+      // rotated v2 vault never silently stores unreadable legacy ciphertext.
       const validItems = parsed.items.filter((i: any) => i.payload !== undefined || i.encryptedBlob);
+      const legacyItems = validItems.filter((i: any) => i.payload === undefined && i.encryptedBlob);
+      if (legacyItems.length > 0) {
+        try {
+          await decryptItem(legacyItems[0].encryptedBlob);
+        } catch {
+          throw new Error(
+            "This legacy encrypted backup uses an older vault encryption key that does not match your current vault. Re-export using a portable v2 backup from the original key before importing."
+          );
+        }
+      }
       const CHUNK_SIZE = 50;
       let totalInserted = 0;
 

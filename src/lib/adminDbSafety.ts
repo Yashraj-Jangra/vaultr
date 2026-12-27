@@ -11,6 +11,7 @@ const REDACTED_COLUMNS_BY_TABLE: Record<string, ReadonlySet<string>> = {
 const READONLY_SECRET_COLUMNS: Record<string, ReadonlySet<string>> = {
   session: new Set(["token"]),
   account: new Set(["password", "accessToken", "refreshToken", "idToken"]),
+  user_profiles: new Set(["kdfIterations", "kdf_iterations", "kdfSalt", "kdf_salt"]),
 };
 
 export function clampPagination(rawLimit: string | null, rawOffset: string | null): {

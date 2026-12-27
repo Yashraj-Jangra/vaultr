@@ -13,7 +13,7 @@ import { db } from "@/db";
 import { vaultAttachments, vaultItems, userProfiles } from "@/db/schema";
 import { eq, and, count, sql } from "drizzle-orm";
 import { uploadAttachment, deleteAttachment } from "@/lib/storage";
-import { parseAttachmentUpload } from "@/lib/attachmentPayload";
+import { parseAttachmentUpload, AttachmentUploadValidationError } from "@/lib/attachmentPayload";
 import { randomUUID } from "crypto";
 
 const MAX_FILE_BYTES      = 25 * 1024 * 1024; // 25 MB (encrypted blob)
@@ -26,7 +26,15 @@ export async function POST(req: NextRequest) {
   try {
     const user = await verifyUserToken(req);
 
-    const parsed = await parseAttachmentUpload(req);
+    let parsed;
+    try {
+      parsed = await parseAttachmentUpload(req);
+    } catch (parseErr) {
+      if (parseErr instanceof AttachmentUploadValidationError) {
+        return NextResponse.json({ error: parseErr.message }, { status: 400 });
+      }
+      throw parseErr;
+    }
     const vaultItemId = parsed.vaultItemId;
     const storedEncryptedName = parsed.encryptedName;
     const mimeType = parsed.mimeType;

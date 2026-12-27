@@ -87,23 +87,40 @@ export async function POST(
       }
       const rotationId = rawRotId;
 
-      // Retry expired rotation stage rows + pending durable cleanup records before uploading
-      const now = new Date();
-      const expiredRows = await db
-        .select({ id: verification.id, value: verification.value })
-        .from(verification)
-        .where(
-          and(
-            like(verification.identifier, `rot-att:${user.id}:%`),
-            lt(verification.expiresAt, now)
+      // Atomically claim expired stages into durable cleanup records so concurrent commits
+      // cannot consume a stage whose object deletion has started.
+      const toClean = await db.transaction(async (tx) => {
+        const now = new Date();
+        const expiredRows = await tx
+          .delete(verification)
+          .where(
+            and(
+              like(verification.identifier, `rot-att:${user.id}:%`),
+              lt(verification.expiresAt, now)
+            )
           )
-        );
-      const pendingCleanupRows = await db
-        .select({ id: verification.id, value: verification.value })
-        .from(verification)
-        .where(like(verification.identifier, `rot-cleanup:${user.id}:%`));
+          .returning({ id: verification.id, value: verification.value });
 
-      const toClean = [...expiredRows, ...pendingCleanupRows];
+        const claimedCleanups: Array<{ id: string; value: string }> = [];
+        for (const row of expiredRows) {
+          const cleanupId = randomUUID();
+          await tx.insert(verification).values({
+            id: cleanupId,
+            identifier: `rot-cleanup:${user.id}:${cleanupId}`,
+            value: row.value,
+            expiresAt: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000),
+          });
+          claimedCleanups.push({ id: cleanupId, value: row.value });
+        }
+
+        const existingCleanups = await tx
+          .select({ id: verification.id, value: verification.value })
+          .from(verification)
+          .where(like(verification.identifier, `rot-cleanup:${user.id}:%`));
+
+        return [...claimedCleanups, ...existingCleanups];
+      });
+
       if (toClean.length > 0) {
         await Promise.allSettled(
           toClean.map(async (r) => {
@@ -186,6 +203,16 @@ export async function POST(
       let stageRegistered = false;
       try {
         const regResult = await db.transaction(async (tx) => {
+          // Lock user_profiles before vault_attachments to match commit lock order.
+          const [lockedProfile] = await tx
+            .select({
+              usedBytes: userProfiles.storageUsedBytes,
+              quotaBytes: userProfiles.storageQuotaBytes,
+            })
+            .from(userProfiles)
+            .where(eq(userProfiles.userId, user.id))
+            .for("update");
+
           const [lockedAttachment] = await tx
             .select()
             .from(vaultAttachments)
@@ -201,15 +228,6 @@ export async function POST(
               status: 409 as const,
             };
           }
-
-          const [lockedProfile] = await tx
-            .select({
-              usedBytes: userProfiles.storageUsedBytes,
-              quotaBytes: userProfiles.storageQuotaBytes,
-            })
-            .from(userProfiles)
-            .where(eq(userProfiles.userId, user.id))
-            .for("update");
 
           const targetIdent = `rot-att:${user.id}:${rotationId}:${lockedAttachment.id}`;
           const activeStages = await tx
@@ -349,6 +367,13 @@ export async function POST(
 
     try {
       const txResult = await db.transaction(async (tx) => {
+        // Lock user_profiles before vault_attachments to match commit lock order.
+        await tx
+          .select({ userId: userProfiles.userId })
+          .from(userProfiles)
+          .where(eq(userProfiles.userId, user.id))
+          .for("update");
+
         const [locked] = await tx
           .select()
           .from(vaultAttachments)

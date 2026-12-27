@@ -211,7 +211,6 @@ export async function POST(req: NextRequest) {
     const commitTime = new Date();
 
     await db.transaction(async (tx) => {
-      const now = new Date();
       // Lock user_profiles first so concurrent folder/item/attachment mutations share one lock order.
       if (kdfIterations !== undefined || kdfSalt !== undefined || verifiedClaims.length > 0) {
         await tx
@@ -225,6 +224,8 @@ export async function POST(req: NextRequest) {
           .where(eq(userProfiles.userId, user.id))
           .for("update");
       }
+      // Capture current timestamp after waiting for locks so expiry checks stay accurate.
+      const now = new Date();
 
       // 1. Collect & consume any staged item batches + manifest for this rotationId
       const itemMap = new Map<string, string>();

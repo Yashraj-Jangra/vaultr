@@ -81,13 +81,14 @@ export function AdminDecryptionModal({ isOpen, onClose, encryptedBlob, itemId, u
       let key: CryptoKey;
 
       if (method === "password") {
-        const parsedIterations = Number.parseInt(kdfIterations, 10);
-        const iterations =
-          Number.isFinite(parsedIterations) && parsedIterations >= 10_000
-            ? parsedIterations
-            : VAULTR_KDF_ITERATIONS_V1;
+        const trimmedIterations = kdfIterations.trim();
+        const parsedIterations = trimmedIterations ? Number(trimmedIterations) : NaN;
+        if (!Number.isInteger(parsedIterations) || parsedIterations < 10_000) {
+          setError("Enter a valid KDF iteration count (integer >= 10,000).");
+          return;
+        }
         // Derive key from password + salt + owner's KDF iteration count
-        key = await deriveKey(password, salt || "vaultr", iterations);
+        key = await deriveKey(password, salt || "vaultr", parsedIterations);
       } else {
         // Parse and import manual raw key
         const rawKeyBytes = parseManualKey(manualKey);
@@ -189,16 +190,21 @@ export function AdminDecryptionModal({ isOpen, onClose, encryptedBlob, itemId, u
                       />
                     </div>
                     <div>
-                      <label className="mb-2 block text-sm font-medium text-[var(--fg-muted)]">
+                      <label
+                        htmlFor="admin-kdf-iterations"
+                        className="mb-2 block text-sm font-medium text-[var(--fg-muted)]"
+                      >
                         KDF Iterations (100000 legacy / 600000 v2)
                       </label>
                       <input
+                        id="admin-kdf-iterations"
+                        name="kdfIterations"
                         type="number"
                         min={10000}
                         step={1}
                         value={kdfIterations}
                         onChange={(e) => setKdfIterations(e.target.value)}
-                        className="w-full rounded-lg border border-[var(--border)] bg-[var(--bg)] p-2.5 text-[var(--fg)] focus:border-[var(--accent)] focus:outline-none font-mono text-sm"
+                        className="w-full rounded-lg border border-[var(--border)] bg-[var(--bg)] p-2.5 text-[var(--fg)] focus:border-[var(--accent)] focus:outline-none font-mono text-base sm:text-sm"
                         required
                       />
                     </div>
