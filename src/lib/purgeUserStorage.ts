@@ -58,12 +58,17 @@ async function purgeBucketPrefixOrThrow(
   }
 }
 
+type DbSelectExecutor = Pick<typeof db, "select">;
+
 /**
  * Paginates through all S3/MinIO objects under a user's attachments prefix (`>1000` keys safe)
  * and deletes each page, failing fast when storage cannot be cleared for existing attachments.
  */
-export async function purgeUserAttachmentsOrThrow(userId: string): Promise<void> {
-  const existing = await db
+export async function purgeUserAttachmentsOrThrow(
+  userId: string,
+  executor: DbSelectExecutor = db
+): Promise<void> {
+  const existing = await executor
     .select({ id: vaultAttachments.id })
     .from(vaultAttachments)
     .where(eq(vaultAttachments.userId, userId))
@@ -76,13 +81,16 @@ export async function purgeUserAttachmentsOrThrow(userId: string): Promise<void>
  * Paginates through a user's hosted avatar objects and fails fast on storage errors when
  * an app-proxied avatar exists so account deletion never leaves orphaned user avatars in MinIO.
  */
-export async function purgeUserAvatarOrThrow(userId: string): Promise<void> {
-  const [profile] = await db
+export async function purgeUserAvatarOrThrow(
+  userId: string,
+  executor: DbSelectExecutor = db
+): Promise<void> {
+  const [profile] = await executor
     .select({ avatarUrl: userProfiles.avatarUrl })
     .from(userProfiles)
     .where(eq(userProfiles.userId, userId))
     .limit(1);
-  const [authUser] = await db
+  const [authUser] = await executor
     .select({ image: user.image })
     .from(user)
     .where(eq(user.id, userId))

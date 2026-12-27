@@ -151,14 +151,16 @@ export async function copySensitiveClipboardNative(value: string, clearSeconds: 
   }
 }
 
-/** Clear all cached credentials from native store on vault lock or logout. */
-export async function clearAutofillCredentials(): Promise<void> {
-  if (Platform.OS !== "android" || !VaultrAutofillModule) return;
+/** Clear all cached credentials from native store on vault lock or logout. Returns false if clearing failed. */
+export async function clearAutofillCredentials(): Promise<boolean> {
+  if (Platform.OS !== "android" || !VaultrAutofillModule) return true;
   try {
     await VaultrAutofillModule.clearCredentials();
     console.log("[Android Autofill] Cleared credentials from native store.");
+    return true;
   } catch (err) {
     console.error("[Android Autofill] Failed to clear credentials:", err);
+    return false;
   }
 }
 

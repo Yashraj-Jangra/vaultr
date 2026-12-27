@@ -22,10 +22,16 @@ export async function POST(req: NextRequest) {
           .where(eq(userProfiles.userId, user.id))
           .for("update");
 
-        await Promise.all([
-          purgeUserAvatarOrThrow(user.id),
-          purgeUserAttachmentsOrThrow(user.id),
+        // Wait for both purges to settle on the transaction connection before throwing so no
+        // storage delete remains in flight after a failed response.
+        const purgeResults = await Promise.allSettled([
+          purgeUserAvatarOrThrow(user.id, tx),
+          purgeUserAttachmentsOrThrow(user.id, tx),
         ]);
+        const failedPurge = purgeResults.find((r): r is PromiseRejectedResult => r.status === "rejected");
+        if (failedPurge) {
+          throw failedPurge.reason;
+        }
 
         await tx.delete(vaultItems).where(eq(vaultItems.userId, user.id));
         await tx.delete(userProfiles).where(eq(userProfiles.userId, user.id));

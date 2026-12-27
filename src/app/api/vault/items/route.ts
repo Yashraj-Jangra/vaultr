@@ -118,7 +118,7 @@ export async function DELETE(req: NextRequest) {
         .set({ scheduledDeleteAt: null, storageUsedBytes: 0 })
         .where(eq(userProfiles.userId, user.id));
 
-      await purgeUserAttachmentsOrThrow(user.id);
+      await purgeUserAttachmentsOrThrow(user.id, tx);
       return "wiped" as const;
     });
 

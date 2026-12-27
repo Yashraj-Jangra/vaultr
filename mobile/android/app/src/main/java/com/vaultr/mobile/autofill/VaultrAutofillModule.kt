@@ -221,11 +221,15 @@ class VaultrAutofillModule(private val reactContext: ReactApplicationContext) :
     @ReactMethod
     fun clearCredentials(promise: Promise) {
         try {
-            AutofillCredentialStore.clear(reactContext)
+            val cleared = AutofillCredentialStore.clear(reactContext)
             val intent = Intent(ACTION_AUTOFILL_UNLOCKED).apply {
                 setPackage(reactContext.packageName)
             }
             reactContext.sendBroadcast(intent)
+            if (!cleared) {
+                promise.reject("CLEAR_ERROR", "Failed to clear autofill credential cache")
+                return
+            }
             promise.resolve(true)
         } catch (e: Exception) {
             promise.reject("CLEAR_ERROR", e.message, e)

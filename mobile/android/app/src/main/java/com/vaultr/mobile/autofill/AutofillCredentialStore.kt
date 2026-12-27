@@ -296,17 +296,21 @@ object AutofillCredentialStore {
         return true
     }
 
-    fun clear(context: Context) {
+    fun clear(context: Context): Boolean {
         cachedItems = emptyList()
         lastUnlockedAt = 0L
+
+        // 1. Migrate/clean pending queues independently so a corrupt pending store never blocks clearing active credentials
+        var pendingMigrated = false
+        var cachePrefsRef: SharedPreferences? = null
         try {
             val prefs = getPrefs(context)
+            cachePrefsRef = prefs
             val departingOwner = (prefs.getString(KEY_OWNER_USER_ID, "") ?: "").trim()
-
-            // Preserve owner-scoped pending passkey queues across sign-out; drop only departing owner's pending logins and unowned legacy entries
             val pendingPrefs = getPendingPrefs(context)
+
+            // Preserve owner-scoped pending passkeys and unowned legacy ("") passkeys until confirmed; drop only departing owner's pending logins
             val passkeyQueues = readOwnerQueueMap(prefs, pendingPrefs, KEY_PENDING_PASSKEYS_BY_OWNER, KEY_PENDING_PASSKEYS, KEY_PENDING_PASSKEYS_OWNER)
-            passkeyQueues.remove("")
             val loginQueues = readOwnerQueueMap(prefs, pendingPrefs, KEY_PENDING_LOGINS_BY_OWNER, KEY_PENDING_LOGINS, null)
             loginQueues.remove("")
             if (departingOwner.isNotBlank()) {
@@ -316,22 +320,37 @@ object AutofillCredentialStore {
             val pendingEditor = pendingPrefs.edit()
             if (passkeyQueues.length() == 0) pendingEditor.remove(KEY_PENDING_PASSKEYS_BY_OWNER) else pendingEditor.putString(KEY_PENDING_PASSKEYS_BY_OWNER, passkeyQueues.toString())
             if (loginQueues.length() == 0) pendingEditor.remove(KEY_PENDING_LOGINS_BY_OWNER) else pendingEditor.putString(KEY_PENDING_LOGINS_BY_OWNER, loginQueues.toString())
-            pendingEditor.commit()
+            pendingMigrated = pendingEditor.commit()
+            if (!pendingMigrated) {
+                Log.w(TAG, "Pending queue commit returned false during sign-out; retaining source queue keys")
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to update pending queues during sign-out; proceeding to clear cached credentials", e)
+        }
 
-            prefs.edit()
+        // 2. Always remove cached credentials, active session metadata, and departing pending logins
+        var cacheCleared = false
+        try {
+            val prefs = cachePrefsRef ?: getPrefs(context)
+            val editor = prefs.edit()
                 .remove(KEY_CREDENTIALS)
                 .remove(KEY_UNLOCKED_AT)
                 .remove(KEY_PENDING_LOGINS)
                 .remove(KEY_OWNER_USER_ID)
-                .remove(KEY_PENDING_PASSKEYS)
-                .remove(KEY_PENDING_PASSKEYS_OWNER)
-                .remove(KEY_PENDING_PASSKEYS_BY_OWNER)
-                .commit()
-            wipeLegacyPlaintextPrefs(context)
-            Log.d(TAG, "Wiped autofill credential store, active session, and departing pending logins")
+            if (pendingMigrated) {
+                editor
+                    .remove(KEY_PENDING_PASSKEYS)
+                    .remove(KEY_PENDING_PASSKEYS_OWNER)
+                    .remove(KEY_PENDING_PASSKEYS_BY_OWNER)
+            }
+            cacheCleared = editor.commit()
+            Log.d(TAG, "Wiped autofill credential store (cacheCleared=$cacheCleared, pendingMigrated=$pendingMigrated)")
         } catch (e: Exception) {
             Log.e(TAG, "Failed to clear credentials", e)
         }
+
+        wipeLegacyPlaintextPrefs(context)
+        return cacheCleared
     }
 
     fun getCount(): Int {
@@ -735,7 +754,11 @@ object AutofillCredentialStore {
             }
 
             queues.put(ownerId, JSONArray(serializeToJson(pending)))
-            pendingPrefs.edit().putString(KEY_PENDING_PASSKEYS_BY_OWNER, queues.toString()).commit()
+            val committed = pendingPrefs.edit().putString(KEY_PENDING_PASSKEYS_BY_OWNER, queues.toString()).commit()
+            if (!committed) {
+                Log.w(TAG, "Failed to commit pending passkey queue for owner='$ownerId'; retaining source entries")
+                return
+            }
             cachePrefs.edit()
                 .remove(KEY_PENDING_PASSKEYS)
                 .remove(KEY_PENDING_PASSKEYS_OWNER)
@@ -793,7 +816,10 @@ object AutofillCredentialStore {
             } else {
                 pEditor.putString(KEY_PENDING_PASSKEYS_BY_OWNER, queues.toString())
             }
-            pEditor.commit()
+            if (!pEditor.commit()) {
+                Log.w(TAG, "Failed to commit acknowledged passkey queue for owner='$activeOwner'; retaining source entries")
+                return
+            }
 
             cachePrefs.edit()
                 .remove(KEY_PENDING_PASSKEYS)
@@ -908,7 +934,10 @@ object AutofillCredentialStore {
             } else {
                 editor.putString(KEY_PENDING_LOGINS_BY_OWNER, queues.toString())
             }
-            editor.commit()
+            if (!editor.commit()) {
+                Log.w(TAG, "Failed to commit acknowledged login queue for owner='$activeOwner'; retaining source entries")
+                return
+            }
             cachePrefs.edit().remove(KEY_PENDING_LOGINS).commit()
         } catch (e: Exception) {
             Log.e(TAG, "Failed to acknowledge pending logins", e)
