@@ -48,41 +48,53 @@ function normalizeFolderPath(raw: string): { path: string; segments: string[] } 
   return { path: segments.join("/"), segments };
 }
 
-async function getStoredCustomFolders(userId: string): Promise<string[]> {
-  try {
-    const profile = await db
-      .select({ customFolders: userProfiles.customFolders })
-      .from(userProfiles)
-      .where(eq(userProfiles.userId, userId))
-      .limit(1);
+type DbTx = Parameters<Parameters<typeof db.transaction>[0]>[0];
 
-    return (profile[0]?.customFolders || []).filter(
-      (f): f is string => typeof f === "string" && f.trim().length > 0
-    );
-  } catch (err) {
-    console.warn("[getStoredCustomFolders] Error reading customFolders:", err);
-    return [];
-  }
+function cleanCustomFolderList(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  return Array.from(
+    new Set(
+      raw.filter((f): f is string => typeof f === "string" && f.trim().length > 0)
+    )
+  ).sort();
 }
 
-async function setStoredCustomFolders(userId: string, customFolders: string[]): Promise<string[]> {
-  try {
-    const unique = Array.from(new Set(customFolders)).sort();
-    await db
-      .insert(userProfiles)
-      .values({
-        userId: userId,
-        customFolders: unique,
-      })
-      .onConflictDoUpdate({
-        target: userProfiles.userId,
-        set: { customFolders: unique },
-      });
-    return unique;
-  } catch (err) {
-    console.warn("[setStoredCustomFolders] Error setting customFolders:", err);
-    return customFolders;
-  }
+async function getStoredCustomFolders(userId: string): Promise<string[]> {
+  const profile = await db
+    .select({ customFolders: userProfiles.customFolders })
+    .from(userProfiles)
+    .where(eq(userProfiles.userId, userId))
+    .limit(1);
+
+  return cleanCustomFolderList(profile[0]?.customFolders);
+}
+
+async function mutateStoredCustomFolders(
+  tx: DbTx,
+  userId: string,
+  updater: (current: string[]) => string[]
+): Promise<string[]> {
+  await tx
+    .insert(userProfiles)
+    .values({ userId, customFolders: [] })
+    .onConflictDoNothing({ target: userProfiles.userId });
+
+  const locked = await tx
+    .select({ customFolders: userProfiles.customFolders })
+    .from(userProfiles)
+    .where(eq(userProfiles.userId, userId))
+    .for("update")
+    .limit(1);
+
+  const current = cleanCustomFolderList(locked[0]?.customFolders);
+  const nextUnique = cleanCustomFolderList(updater(current));
+
+  await tx
+    .update(userProfiles)
+    .set({ customFolders: nextUnique })
+    .where(eq(userProfiles.userId, userId));
+
+  return nextUnique;
 }
 
 // ── GET: list folders with counts (including empty custom folders) ─────────────
@@ -167,8 +179,9 @@ export async function POST(req: NextRequest) {
       newPaths.push(normalized.segments.slice(0, i).join("/"));
     }
 
-    const current = await getStoredCustomFolders(user.id);
-    const updatedCustom = await setStoredCustomFolders(user.id, [...current, ...newPaths]);
+    const updatedCustom = await db.transaction((tx) =>
+      mutateStoredCustomFolders(tx, user.id, (current) => [...current, ...newPaths])
+    );
 
     return NextResponse.json({ success: true, folder: fullPath, customFolders: updatedCustom });
   } catch (err) {
@@ -213,38 +226,40 @@ export async function PATCH(req: NextRequest) {
     // 1-indexed for Postgres substring: extracts the '/' prefix and nested path (e.g. from 'Work/Project', extracts '/Project' to concatenate with '${to}')
     const fromLen = from.length + 1;
 
-    const updated = await db
-      .update(vaultItems)
-      .set({
-        folder: sql`CASE 
-          WHEN ${vaultItems.folder} = ${from} THEN ${to}::text
-          WHEN starts_with(${vaultItems.folder}, ${fromPrefix}) THEN ${to} || substring(${vaultItems.folder} from ${fromLen})
-          ELSE ${vaultItems.folder}
-        END`,
-        updatedAt: new Date(),
-      })
-      .where(
-        and(
-          eq(vaultItems.userId, user.id),
-          or(
-            eq(vaultItems.folder, from),
-            sql<boolean>`starts_with(${vaultItems.folder}, ${fromPrefix})`
+    const { updatedCount, uniqueCustom } = await db.transaction(async (tx) => {
+      const updated = await tx
+        .update(vaultItems)
+        .set({
+          folder: sql`CASE 
+            WHEN ${vaultItems.folder} = ${from} THEN ${to}::text
+            WHEN starts_with(${vaultItems.folder}, ${fromPrefix}) THEN ${to} || substring(${vaultItems.folder} from ${fromLen})
+            ELSE ${vaultItems.folder}
+          END`,
+          updatedAt: new Date(),
+        })
+        .where(
+          and(
+            eq(vaultItems.userId, user.id),
+            or(
+              eq(vaultItems.folder, from),
+              sql<boolean>`starts_with(${vaultItems.folder}, ${fromPrefix})`
+            )
           )
         )
-      )
-      .returning({ id: vaultItems.id });
+        .returning({ id: vaultItems.id });
 
-    // Also rename in userProfiles.customFolders
-    const currentCustom = await getStoredCustomFolders(user.id);
-    const updatedCustomList = currentCustom.map((f) => {
-      if (f === from) return to;
-      if (f.startsWith(fromPrefix)) return `${to}/${f.slice(fromPrefix.length)}`;
-      return f;
+      const unique = await mutateStoredCustomFolders(tx, user.id, (currentCustom) =>
+        currentCustom.map((f) => {
+          if (f === from) return to;
+          if (f.startsWith(fromPrefix)) return `${to}/${f.slice(fromPrefix.length)}`;
+          return f;
+        })
+      );
+
+      return { updatedCount: updated.length, uniqueCustom: unique };
     });
 
-    const uniqueCustom = await setStoredCustomFolders(user.id, updatedCustomList);
-
-    return NextResponse.json({ updated: updated.length, customFolders: uniqueCustom });
+    return NextResponse.json({ updated: updatedCount, to, customFolders: uniqueCustom });
   } catch (err) {
     if (err instanceof Response) return err;
     console.error("[PATCH /api/vault/folders]", err);
@@ -284,29 +299,29 @@ export async function DELETE(req: NextRequest) {
       updatePayload = { folder: null, updatedAt: now };
     }
 
-    const updated = await db
-      .update(vaultItems)
-      .set(updatePayload)
-      .where(
-        and(
-          eq(vaultItems.userId, user.id),
-          or(
-            eq(vaultItems.folder, name),
-            sql<boolean>`starts_with(${vaultItems.folder}, ${namePrefix})`
+    const { updatedCount, uniqueCustom } = await db.transaction(async (tx) => {
+      const updated = await tx
+        .update(vaultItems)
+        .set(updatePayload)
+        .where(
+          and(
+            eq(vaultItems.userId, user.id),
+            or(
+              eq(vaultItems.folder, name),
+              sql<boolean>`starts_with(${vaultItems.folder}, ${namePrefix})`
+            )
           )
         )
-      )
-      .returning({ id: vaultItems.id });
+        .returning({ id: vaultItems.id });
 
-    // Also remove from userProfiles.customFolders
-    const currentCustom = await getStoredCustomFolders(user.id);
-    const updatedCustomList = currentCustom.filter(
-      (f) => f !== name && !f.startsWith(namePrefix)
-    );
+      const unique = await mutateStoredCustomFolders(tx, user.id, (currentCustom) =>
+        currentCustom.filter((f) => f !== name && !f.startsWith(namePrefix))
+      );
 
-    const uniqueCustom = await setStoredCustomFolders(user.id, updatedCustomList);
+      return { updatedCount: updated.length, uniqueCustom: unique };
+    });
 
-    return NextResponse.json({ updated: updated.length, disposition, customFolders: uniqueCustom });
+    return NextResponse.json({ updated: updatedCount, disposition, customFolders: uniqueCustom });
   } catch (err) {
     if (err instanceof Response) return err;
     console.error("[DELETE /api/vault/folders]", err);

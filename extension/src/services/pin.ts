@@ -127,14 +127,17 @@ export async function setupPin(
       try {
         const controller = new AbortController();
         const timeout = setTimeout(() => controller.abort(), 3000);
-        const res = await fetch(`${cleanUrl}/api/vault/profile`, {
-          credentials: "include",
-          signal: controller.signal,
-        });
-        clearTimeout(timeout);
-        if (res.ok) {
-          const profile = await res.json();
-          lastPasswordChangedAt = profile?.lastPasswordChangedAt || null;
+        try {
+          const res = await fetch(`${cleanUrl}/api/vault/profile`, {
+            credentials: "include",
+            signal: controller.signal,
+          });
+          if (res.ok) {
+            const profile = await res.json();
+            lastPasswordChangedAt = profile?.lastPasswordChangedAt || null;
+          }
+        } finally {
+          clearTimeout(timeout);
         }
       } catch {}
     }

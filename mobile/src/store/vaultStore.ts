@@ -55,7 +55,7 @@ interface VaultState {
   // Folder Actions
   loadFolders?: () => Promise<void>;
   createFolder?: (name: string) => Promise<void>;
-  addCustomFolder: (folderPath: string) => Promise<void>;
+  addCustomFolder: (folderPath: string) => Promise<string>;
   renameFolder: (from: string, to: string) => Promise<void>;
   deleteFolder: (name: string, disposition?: "uncategorize" | "trash") => Promise<void>;
 
@@ -855,7 +855,7 @@ export const useVaultStore = create<VaultState>((set, get) => ({
 
   addCustomFolder: async (folderPath: string) => {
     const trimmed = folderPath.trim();
-    if (!trimmed) return;
+    if (!trimmed) return "";
     const { customFolders, accountUser, isOnline } = get();
     if (!isOnline) {
       throw new Error("Internet connection is required to create folders.");
@@ -890,6 +890,7 @@ export const useVaultStore = create<VaultState>((set, get) => ({
         await AsyncStorage.setItem(`vaultr_custom_folders_${accountUser.id}`, JSON.stringify(next));
       } catch {}
     }
+    return canonical;
   },
 
   renameFolder: async (from: string, to: string) => {

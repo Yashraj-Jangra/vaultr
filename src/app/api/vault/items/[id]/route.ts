@@ -60,12 +60,15 @@ export async function PATCH(
     if (data.hasTotp       !== undefined) updatePayload.hasTotp       = data.hasTotp;
     if (data.tags          !== undefined) updatePayload.tags          = data.tags;
     if ("deletedAt" in data)              updatePayload.deletedAt     = data.deletedAt ? new Date(data.deletedAt) : null;
-    if (data.updatedAt     !== undefined) updatePayload.updatedAt     = new Date(data.updatedAt);
-    else                                  updatePayload.updatedAt     = new Date();
 
     const [item] = await db
       .update(vaultItems)
-      .set(updatePayload)
+      .set({
+        ...updatePayload,
+        // Always advance updatedAt monotonically using the server clock so lagging
+        // client clocks cannot hide edits from real-time stream revision checks.
+        updatedAt: sql`GREATEST(NOW(), COALESCE(${vaultItems.updatedAt}, to_timestamp(0)) + interval '1 millisecond')`,
+      })
       .where(and(eq(vaultItems.id, id), eq(vaultItems.userId, user.id)))
       .returning();
 

@@ -472,13 +472,16 @@ export function Sidebar({ mobileOpen, onClose }: SidebarProps) {
   // Handlers forwarded to tree nodes
   const handleRename = async (from: string, to: string) => {
     if (from === to) return;
-    await renameFolder(from, to);
+    const canonicalTo =
+      (await renameFolder(from, to)) ||
+      to.split("/").map((s) => s.trim()).filter(Boolean).join("/");
+    if (!canonicalTo || from === canonicalTo) return;
     setCollapsedFolderNodes(prev => {
       const fromPrefix = `${from}/`;
       const next = new Set<string>();
       prev.forEach(p => {
-        if (p === from) next.add(to);
-        else if (p.startsWith(fromPrefix)) next.add(`${to}/${p.slice(fromPrefix.length)}`);
+        if (p === from) next.add(canonicalTo);
+        else if (p.startsWith(fromPrefix)) next.add(`${canonicalTo}/${p.slice(fromPrefix.length)}`);
         else next.add(p);
       });
       try { localStorage.setItem(COLLAPSE_KEY, JSON.stringify([...next])); } catch {}
@@ -486,8 +489,8 @@ export function Sidebar({ mobileOpen, onClose }: SidebarProps) {
     });
     if (activeFolder === from || activeFolder?.startsWith(from + "/")) {
       const newActive = activeFolder === from
-        ? to
-        : `${to}/${activeFolder.slice(from.length + 1)}`;
+        ? canonicalTo
+        : `${canonicalTo}/${activeFolder.slice(from.length + 1)}`;
       router.replace(`/vault?folder=${encodeURIComponent(newActive)}`);
     }
   };
@@ -527,11 +530,11 @@ export function Sidebar({ mobileOpen, onClose }: SidebarProps) {
     const newPath = `${parentPath}/${childName}`;
     const gen = folderNavGenRef.current;
     try {
-      await addCustomFolder(newPath);
+      const canonical = await addCustomFolder(newPath);
       if (folderNavGenRef.current !== gen) return;
       // Expand the parent so the child is immediately visible
       if (collapsedFolderNodes.has(parentPath)) toggleFolderNode(parentPath);
-      router.push(`/vault?folder=${encodeURIComponent(newPath)}`);
+      router.push(`/vault?folder=${encodeURIComponent(canonical || newPath)}`);
     } catch {
       // Server persistence failed; do not navigate to non-existent folder
     }
@@ -540,10 +543,10 @@ export function Sidebar({ mobileOpen, onClose }: SidebarProps) {
   const handleCreateRoot = async (name: string) => {
     const gen = folderNavGenRef.current;
     try {
-      await addCustomFolder(name);
+      const canonical = await addCustomFolder(name);
       setCreatingRootFolder(false);
       if (folderNavGenRef.current !== gen) return;
-      router.push(`/vault?folder=${encodeURIComponent(name)}`);
+      router.push(`/vault?folder=${encodeURIComponent(canonical || name)}`);
     } catch {
       // Keep root folder input open if creation failed
     }

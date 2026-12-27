@@ -126,3 +126,41 @@ test("extension PIN service persists rate limits and rejects missing WebCrypto C
   assert.equal(bad.success, false);
   assert.equal(bad.remainingAttempts, 4);
 });
+
+test("setupPin keeps profile-request abort timer active through res.json()", async () => {
+  const originalFetch = globalThis.fetch;
+  let abortedDuringJson = false;
+  globalThis.fetch = (async (_url: string | URL | Request, init?: RequestInit) => {
+    const signal = init?.signal;
+    return {
+      ok: true,
+      json: () =>
+        new Promise((_resolve, reject) => {
+          if (signal?.aborted) {
+            abortedDuringJson = true;
+            reject(Object.assign(new Error("aborted"), { name: "AbortError" }));
+            return;
+          }
+          signal?.addEventListener(
+            "abort",
+            () => {
+              abortedDuringJson = true;
+              reject(Object.assign(new Error("aborted"), { name: "AbortError" }));
+            },
+            { once: true }
+          );
+        }),
+    } as unknown as Response;
+  }) as typeof fetch;
+
+  try {
+    const start = Date.now();
+    const res = await setupPin("4829", "MasterPass!123", "https://vaultr.example.com");
+    const elapsed = Date.now() - start;
+    assert.equal(res.success, true);
+    assert.equal(abortedDuringJson, true);
+    assert.ok(elapsed < 4500, `expected abort near 3s, got ${elapsed}ms`);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
