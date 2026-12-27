@@ -36,20 +36,36 @@ export async function POST(req: NextRequest) {
     const user = await verifyUserToken(req);
 
     const clientIp = getClientIp(req);
-    const rlKey = `schedule_delete_post:${user.id}:${clientIp}`;
-    const rl = rateLimit(rlKey, RATE_LIMIT_OPTIONS);
-    const headers = getRateLimitHeaders(rl);
-
-    if (!rl.success) {
+    const userRl = rateLimit(`schedule_delete_post:user:${user.id}`, RATE_LIMIT_OPTIONS);
+    if (!userRl.success) {
       return NextResponse.json(
         { error: "Too many schedule deletion requests. Please wait." },
-        { status: 429, headers }
+        { status: 429, headers: getRateLimitHeaders(userRl) }
       );
     }
 
-    const body = await req.json();
+    if (clientIp) {
+      const ipRl = rateLimit(`schedule_delete_post:ip:${clientIp}`, {
+        limit: RATE_LIMIT_OPTIONS.limit * 2,
+        windowMs: RATE_LIMIT_OPTIONS.windowMs,
+      });
+      if (!ipRl.success) {
+        return NextResponse.json(
+          { error: "Too many schedule deletion requests. Please wait." },
+          { status: 429, headers: getRateLimitHeaders(ipRl) }
+        );
+      }
+    }
+    const headers = getRateLimitHeaders(userRl);
 
-    if (body.confirm !== "DELETE") {
+    let body: { confirm?: unknown } | null = null;
+    try {
+      body = await req.json();
+    } catch {
+      return NextResponse.json({ error: "Invalid JSON request body" }, { status: 400, headers });
+    }
+
+    if (!body || body.confirm !== "DELETE") {
       return NextResponse.json({ error: 'Confirmation string "DELETE" required' }, { status: 400, headers });
     }
 
@@ -67,11 +83,12 @@ export async function POST(req: NextRequest) {
       });
 
     // Send warning email if SMTP is configured
+    let emailDispatched = false;
     try {
       const conn = await createTransporter();
       if (conn && user.email) {
         const appUrl = process.env.NEXT_PUBLIC_APP_URL || "";
-        const cancelUrl = `${appUrl}/settings?tab=data`;
+        const cancelUrl = `${appUrl}/settings/data`;
 
         await conn.transporter.sendMail({
           from: conn.fromAddress,
@@ -99,6 +116,7 @@ export async function POST(req: NextRequest) {
           text: `Vault Deletion Scheduled.\n\nAll data in your Vaultr vault is scheduled for permanent deletion in 24 hours (${scheduledDeleteAt.toUTCString()}).\n\nIf you did not request this, please sign in immediately and cancel the deletion from Settings -> Data: ${cancelUrl}`,
           attachments: getBrandLogoAttachment(),
         });
+        emailDispatched = true;
       }
     } catch (emailErr) {
       console.error("[schedule-delete POST] Failed to send email alert:", emailErr);
@@ -107,6 +125,7 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({
       success: true,
       scheduledDeleteAt: scheduledDeleteAt.toISOString(),
+      emailDispatched,
     }, { headers });
   } catch (err) {
     if (err instanceof Response) return err;

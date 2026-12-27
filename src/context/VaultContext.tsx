@@ -70,15 +70,15 @@ export interface VaultContextValue {
   /** Permanently delete all items currently in trash. */
   emptyTrash: () => Promise<number>;
   /** Add a folder (and its ancestors) to custom persisted folders list. */
-  addCustomFolder: (folderPath: string) => void;
+  addCustomFolder: (folderPath: string) => Promise<void>;
   /** Rename a folder across all items that have it. */
   renameFolder: (from: string, to: string) => Promise<void>;
   /** Delete a folder — move items to uncategorized (default) or trash. */
   deleteFolder: (name: string, disposition?: "uncategorize" | "trash") => Promise<void>;
   /** Re-fetch items from server */
-  fetchItems: () => Promise<void>;
+  fetchItems: (force?: boolean) => Promise<VaultItem[]>;
   /** Alias for fetchItems */
-  refreshItems: () => Promise<void>;
+  refreshItems: (force?: boolean) => Promise<VaultItem[]>;
 }
 
 // ─── Constants ────────────────────────────────────────────────────────────────
@@ -167,12 +167,18 @@ export function VaultProvider({ children }: { children: React.ReactNode }) {
 
   const lastFetchTimeRef = useRef(0);
   const fetchingRef = useRef(false);
+  const itemsRef = useRef<VaultItem[]>([]);
+  useEffect(() => {
+    itemsRef.current = items;
+  }, [items]);
 
   // ── Fetch vault items from REST API
-  const fetchItems = useCallback(async () => {
-    if (!user?.id) return;
+  const fetchItems = useCallback(async (force = false): Promise<VaultItem[]> => {
+    if (!user?.id) return [];
     const now = Date.now();
-    if (fetchingRef.current || now - lastFetchTimeRef.current < 1000) return;
+    if (!force && (fetchingRef.current || now - lastFetchTimeRef.current < 1000)) {
+      return itemsRef.current;
+    }
     fetchingRef.current = true;
     lastFetchTimeRef.current = now;
     try {
@@ -182,6 +188,7 @@ export function VaultProvider({ children }: { children: React.ReactNode }) {
         .sort((a: VaultItem, b: VaultItem) =>
           new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime()
         );
+      itemsRef.current = list;
       setItems(list);
 
       // Sync server folders (including custom empty folders)
@@ -200,8 +207,10 @@ export function VaultProvider({ children }: { children: React.ReactNode }) {
           });
         }
       } catch {}
+      return list;
     } catch (err) {
       console.error("[VaultContext] fetchItems error", err);
+      return itemsRef.current;
     } finally {
       fetchingRef.current = false;
       setIsLoading(false);
@@ -502,14 +511,14 @@ export function VaultProvider({ children }: { children: React.ReactNode }) {
 
   const emptyTrash = useCallback(async (): Promise<number> => {
     if (!user?.id) return 0;
-    // Refresh items first to avoid acting on stale client state
-    await fetchItems();
-    const trashItems = items.filter(i => !!i.deletedAt);
+    // Force refresh and filter the returned array directly (avoids stale React closure)
+    const freshItems = await fetchItems(true);
+    const trashItems = freshItems.filter(i => !!i.deletedAt);
     if (trashItems.length === 0) return 0;
     const ids = trashItems.map(i => i.id);
     const count = await batchAction("purge", ids);
     return count;
-  }, [user, items, batchAction, fetchItems]);
+  }, [user, batchAction, fetchItems]);
 
   // ── Custom / empty folders state (persisted per user)
   const CUSTOM_FOLDERS_KEY = user?.id ? `vaultr_custom_folders_${user.id}` : null;
@@ -538,15 +547,11 @@ export function VaultProvider({ children }: { children: React.ReactNode }) {
     const trimmed = folderPath.trim();
     if (!trimmed) return;
 
-    try {
-      await apiFetch("/api/vault/folders", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ name: trimmed }),
-      });
-    } catch (err) {
-      console.warn("[VaultContext] addCustomFolder network error:", err);
-    }
+    await apiFetch("/api/vault/folders", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name: trimmed }),
+    });
 
     setCustomFolders(prev => {
       const set = new Set(prev);

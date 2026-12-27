@@ -50,54 +50,69 @@ export async function generateAndStoreOtp(userId: string): Promise<string> {
   return otp;
 }
 
+function timingSafeStringEqual(expected: string, actual: string): boolean {
+  const expectedDigest = crypto.createHash("sha256").update(expected, "utf8").digest();
+  const actualDigest = crypto.createHash("sha256").update(actual, "utf8").digest();
+  return crypto.timingSafeEqual(expectedDigest, actualDigest);
+}
+
 export async function verifyOtp(userId: string, inputOtp: string): Promise<boolean> {
+  if (typeof inputOtp !== "string") return false;
+  const trimmedInput = inputOtp.trim();
+  if (!trimmedInput) return false;
+
   const identifier = getIdentifier(userId);
   const now = new Date();
 
-  // Find active, non-expired verification record
-  const [record] = await db
-    .select()
-    .from(verification)
-    .where(
-      and(
-        eq(verification.identifier, identifier),
-        gt(verification.expiresAt, now)
+  return db.transaction(async (tx) => {
+    // Acquire row-level lock inside transaction to prevent parallel brute-force race conditions
+    const [record] = await tx
+      .select()
+      .from(verification)
+      .where(
+        and(
+          eq(verification.identifier, identifier),
+          gt(verification.expiresAt, now)
+        )
       )
-    )
-    .limit(1);
+      .limit(1)
+      .for("update");
 
-  if (!record) {
-    // Also clean up any lingering expired records for hygiene
+    if (!record) {
+      await tx.delete(verification).where(eq(verification.identifier, identifier));
+      return false;
+    }
+
+    let payload: StoredPayload;
     try {
-      await db.delete(verification).where(eq(verification.identifier, identifier));
-    } catch {}
-    return false;
-  }
+      payload = JSON.parse(record.value);
+    } catch {
+      payload = { otp: record.value, attempts: 0 };
+    }
 
-  let payload: StoredPayload;
-  try {
-    payload = JSON.parse(record.value);
-  } catch {
-    // Fallback if value was stored as a raw OTP string
-    payload = { otp: record.value, attempts: 0 };
-  }
+    if (typeof payload.attempts !== "number" || !Number.isFinite(payload.attempts)) {
+      payload.attempts = 0;
+    }
+    if (payload.attempts >= MAX_ATTEMPTS) {
+      await tx.delete(verification).where(eq(verification.id, record.id));
+      return false;
+    }
 
-  payload.attempts += 1;
-  const isValid = payload.otp === inputOtp.trim();
+    payload.attempts += 1;
+    const isValid = typeof payload.otp === "string" && timingSafeStringEqual(payload.otp, trimmedInput);
 
-  if (isValid || payload.attempts >= MAX_ATTEMPTS) {
-    // Immediately invalidate on success or max failed attempts
-    await db.delete(verification).where(eq(verification.id, record.id));
-  } else {
-    // Update attempts counter
-    await db
-      .update(verification)
-      .set({
-        value: JSON.stringify(payload),
-        updatedAt: now,
-      })
-      .where(eq(verification.id, record.id));
-  }
+    if (isValid || payload.attempts >= MAX_ATTEMPTS) {
+      await tx.delete(verification).where(eq(verification.id, record.id));
+    } else {
+      await tx
+        .update(verification)
+        .set({
+          value: JSON.stringify(payload),
+          updatedAt: now,
+        })
+        .where(eq(verification.id, record.id));
+    }
 
-  return isValid;
+    return isValid;
+  });
 }

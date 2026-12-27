@@ -53,28 +53,63 @@ function friendly(err: unknown): string {
 // session.user.image may contain old internal MinIO URLs (http://minio:9000/...)
 // or a previous public MinIO domain. Rewrite them to the app proxy path so the
 // browser fetches via /api/avatars/ instead of hitting MinIO directly.
+function isHostnameOrSubdomain(hostname: string, root: string): boolean {
+  const clean = hostname.toLowerCase();
+  return clean === root || clean.endsWith(`.${root}`);
+}
+
+const SAFE_RASTER_DATA_IMAGE_RE =
+  /^data:image\/(?:png|jpeg|jpg|gif|webp);base64,[A-Za-z0-9+/=]+$/i;
+
 function rewriteAvatarUrl(url: string | null | undefined): string | null {
   if (!url) return null;
-  // Google OAuth avatars — always valid external URLs, leave alone
-  if (url.includes("googleusercontent.com")) return url;
-  
+  const trimmed = url.trim();
+  if (!trimmed) return null;
+
+  if (SAFE_RASTER_DATA_IMAGE_RE.test(trimmed)) {
+    return trimmed;
+  }
+
   // Already relative proxy path — leave as-is
-  if (url.startsWith("/api/avatars/")) return url;
+  if (trimmed.startsWith("/api/avatars/")) return trimmed;
 
-  // If it's an absolute proxy URL (containing /api/avatars/), make it relative
-  if (url.includes("/api/avatars/")) {
-    const match = url.match(/\/api\/avatars\/(.+)$/);
-    if (match) {
-      return `/api/avatars/${match[1]}`;
+  try {
+    const isRelative =
+      trimmed.startsWith("/") ||
+      trimmed.startsWith("./") ||
+      trimmed.startsWith("../");
+    const parsed = isRelative
+      ? new URL(trimmed, "https://vaultr.local")
+      : new URL(trimmed);
+
+    if (!isRelative && parsed.protocol === "https:" && isHostnameOrSubdomain(parsed.hostname, "googleusercontent.com")) {
+      return parsed.href;
     }
-  }
 
-  // Any URL whose path contains /avatars/ (old MinIO direct or public-URL format)
-  const match = url.match(/\/avatars\/(.+)$/);
-  if (match) {
-    return `/api/avatars/${match[1]}`;
+    const apiIdx = parsed.pathname.indexOf("/api/avatars/");
+    if (apiIdx !== -1) {
+      return parsed.pathname.slice(apiIdx);
+    }
+
+    const directIdx = parsed.pathname.indexOf("/avatars/");
+    if (directIdx !== -1) {
+      const remainder = parsed.pathname.slice(directIdx + "/avatars/".length);
+      if (remainder) {
+        return `/api/avatars/${remainder}`;
+      }
+    }
+
+    if (isRelative) {
+      return parsed.pathname;
+    }
+
+    if (parsed.protocol === "https:" || parsed.protocol === "http:") {
+      return parsed.href;
+    }
+    return null;
+  } catch {
+    return null;
   }
-  return url;
 }
 
 // ─── Types ────────────────────────────────────────────────────────────────────

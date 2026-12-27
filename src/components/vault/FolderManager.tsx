@@ -294,18 +294,28 @@ export function FolderManager({ open, onClose }: FolderManagerProps) {
     }
   };
 
-  const handleCreateChild = (parent: string, name: string) => {
+  const handleCreateChild = async (parent: string, name: string) => {
     const path = `${parent}/${name}`;
-    addCustomFolder(path);
-    onClose();
-    router.push(`/vault?folder=${encodeURIComponent(path)}`);
+    try {
+      setError("");
+      await addCustomFolder(path);
+      onClose();
+      router.push(`/vault?folder=${encodeURIComponent(path)}`);
+    } catch (err: any) {
+      setError(err?.message || "Failed to create folder");
+    }
   };
 
   const handleCreateRoot = async (name: string) => {
-    setCreatingRoot(false);
-    addCustomFolder(name);
-    onClose();
-    router.push(`/vault?folder=${encodeURIComponent(name)}`);
+    try {
+      setError("");
+      await addCustomFolder(name);
+      setCreatingRoot(false);
+      onClose();
+      router.push(`/vault?folder=${encodeURIComponent(name)}`);
+    } catch (err: any) {
+      setError(err?.message || "Failed to create folder");
+    }
   };
 
   const handleNavigate = (path: string) => {

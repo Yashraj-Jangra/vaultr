@@ -5,58 +5,93 @@
  */
 import { Platform } from "react-native";
 
+const SAFE_RASTER_DATA_IMAGE_RE =
+  /^data:image\/(?:png|jpeg|jpg|gif|webp);base64,[A-Za-z0-9+/=]+$/i;
+
+function isHostnameOrSubdomain(hostname: string, root: string): boolean {
+  const clean = hostname.toLowerCase();
+  return clean === root || clean.endsWith(`.${root}`);
+}
+
+function normalizeServerOrigin(serverUrl?: string | null): string {
+  const fallback = "https://vaultr.cvweb.qzz.io";
+  const raw = typeof serverUrl === "string" && serverUrl.trim() ? serverUrl.trim() : fallback;
+  try {
+    const parsed = new URL(raw);
+    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+      return fallback;
+    }
+    if (Platform.OS === "android" && (parsed.hostname === "localhost" || parsed.hostname === "127.0.0.1")) {
+      parsed.hostname = "10.0.2.2";
+    }
+    let href = parsed.href;
+    while (href.endsWith("/")) href = href.slice(0, -1);
+    return href;
+  } catch {
+    return fallback;
+  }
+}
+
 export function getAvatarUri(image?: string | null, serverUrl?: string | null): string | null {
   if (!image || typeof image !== "string" || !image.trim()) return null;
 
   const trimmed = image.trim();
 
-  // Local device URIs or Base64 data URIs
+  // Local device URIs or strict raster image Base64 data URIs
   if (
     trimmed.startsWith("file://") ||
     trimmed.startsWith("content://") ||
-    trimmed.startsWith("data:")
+    SAFE_RASTER_DATA_IMAGE_RE.test(trimmed)
   ) {
     return trimmed;
   }
 
-  // External provider avatars (e.g. Google user profile photos)
-  if (
-    trimmed.includes("googleusercontent.com") ||
-    trimmed.includes("gravatar.com") ||
-    trimmed.includes("githubusercontent.com")
-  ) {
-    return trimmed;
+  if (trimmed.toLowerCase().startsWith("data:")) {
+    return null;
   }
 
-  let cleanServer = (serverUrl || "https://vaultr.cvweb.qzz.io").replace(/\/+$/, "");
-  if (Platform.OS === "android") {
-    cleanServer = cleanServer.replace("localhost", "10.0.2.2").replace("127.0.0.1", "10.0.2.2");
-  }
+  const cleanServer = normalizeServerOrigin(serverUrl);
 
-  // If it contains the app's proxy path (/api/avatars/...)
-  if (trimmed.includes("/api/avatars/")) {
-    const match = trimmed.match(/\/api\/avatars\/(.+)$/);
-    if (match) {
-      return `${cleanServer}/api/avatars/${match[1]}`;
+  try {
+    const isRelative =
+      trimmed.startsWith("/") ||
+      trimmed.startsWith("./") ||
+      trimmed.startsWith("../");
+    const parsed = isRelative ? new URL(trimmed, cleanServer) : new URL(trimmed);
+
+    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+      return null;
     }
-  }
 
-  // If it contains MinIO / S3 direct avatars bucket path (/avatars/...)
-  if (trimmed.includes("/avatars/")) {
-    const match = trimmed.match(/\/avatars\/(.+)$/);
-    if (match) {
-      return `${cleanServer}/api/avatars/${match[1]}`;
+    const host = parsed.hostname.toLowerCase();
+    if (
+      !isRelative &&
+      parsed.protocol === "https:" &&
+      (isHostnameOrSubdomain(host, "googleusercontent.com") ||
+        isHostnameOrSubdomain(host, "gravatar.com") ||
+        isHostnameOrSubdomain(host, "githubusercontent.com"))
+    ) {
+      return parsed.href;
     }
-  }
 
-  // If it's already an absolute external HTTP/HTTPS URL
-  if (trimmed.startsWith("http://") || trimmed.startsWith("https://")) {
-    if (Platform.OS === "android") {
-      return trimmed.replace("localhost", "10.0.2.2").replace("127.0.0.1", "10.0.2.2");
+    const apiIdx = parsed.pathname.indexOf("/api/avatars/");
+    if (apiIdx !== -1) {
+      return `${cleanServer}${parsed.pathname.slice(apiIdx)}${parsed.search}`;
     }
-    return trimmed;
-  }
 
-  const cleanPath = trimmed.startsWith("/") ? trimmed : `/${trimmed}`;
-  return `${cleanServer}${cleanPath}`;
+    const directIdx = parsed.pathname.indexOf("/avatars/");
+    if (directIdx !== -1) {
+      const remainder = parsed.pathname.slice(directIdx + "/avatars/".length);
+      if (remainder) {
+        return `${cleanServer}/api/avatars/${remainder}${parsed.search}`;
+      }
+    }
+
+    if (Platform.OS === "android" && (host === "localhost" || host === "127.0.0.1")) {
+      parsed.hostname = "10.0.2.2";
+    }
+    return parsed.href;
+  } catch {
+    return null;
+  }
 }

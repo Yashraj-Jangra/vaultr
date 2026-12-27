@@ -150,9 +150,10 @@ class VaultrCredentialProviderService : CredentialProviderService() {
                         Log.d(TAG, "Added passkey entry for ${passkey.username} on $rpId")
                     }
                 } else if (option is BeginGetPasswordOption) {
-                    val target = if (origin.isNotBlank()) origin else callingPackage
-                    val matches = AutofillCredentialStore.findMatchesInStorage(applicationContext, target)
-                    Log.d(TAG, "Found ${matches.size} password match(es) for target: '$target'")
+                    val webOrigin = origin.ifBlank { null }
+                    val pkgTarget = if (webOrigin == null) callingPackage.ifBlank { null } else null
+                    val matches = AutofillCredentialStore.findMatchesInStorage(applicationContext, webOrigin, pkgTarget)
+                    Log.d(TAG, "Found ${matches.size} password match(es) for origin='$webOrigin' pkg='$callingPackage'")
 
                     for (login in matches) {
                         if (login.password.isBlank()) continue
@@ -184,7 +185,7 @@ class VaultrCredentialProviderService : CredentialProviderService() {
                         }.build()
 
                         responseBuilder.addCredentialEntry(entry)
-                        Log.d(TAG, "Added password entry for ${login.username} on $target")
+                        Log.d(TAG, "Added password entry for ${login.username} on ${webOrigin ?: pkgTarget}")
                     }
                 }
             }

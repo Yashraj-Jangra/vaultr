@@ -6,13 +6,15 @@
   "module": "src/index.ts",
   "types": "src/index.ts",
   "scripts": {
-    "build": "tsc"
+    "build": "tsc",
+    "test": "tsc -p tsconfig.test.json && node --test .test-dist/tests/*.test.js"
   },
   "devDependencies": {
     "typescript": "^5"
   },
   "dependencies": {
     "@noble/ciphers": "^2.3.0",
-    "@noble/hashes": "^2.3.0"
+    "@noble/hashes": "^2.3.0",
+    "tldts": "^7.6.10"
   }
 }

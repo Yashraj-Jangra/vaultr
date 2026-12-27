@@ -198,6 +198,23 @@ export const DEFAULT_CARD_EASTER_EGGS: string[] = [
   "MYSTERYCARD", "GUESSWORK", "WHATEVERCARD", "ANXIETY EXPRESS", "ALIEN EXPRESS"
 ];
 
+function secureRandomInt(maxExclusive: number): number {
+  if (maxExclusive <= 1) return 0;
+  const cryptoApi = globalThis.crypto;
+  if (!cryptoApi?.getRandomValues) {
+    throw new Error("Cryptographically secure random generator unavailable.");
+  }
+  const range = 0x1_0000_0000;
+  const limit = range - (range % maxExclusive);
+  const buf = new Uint32Array(1);
+  let value = 0;
+  do {
+    cryptoApi.getRandomValues(buf);
+    value = buf[0];
+  } while (value >= limit);
+  return value % maxExclusive;
+}
+
 /**
  * Returns a random easter egg index from the list, guaranteeing that if multiple
  * eggs exist and a current index is provided, the returned random index is different
@@ -207,9 +224,9 @@ export function getRandomEggIndex(currentIndex: number | null, count: number): n
   if (count <= 1) return 0;
   const safeCurrent = (currentIndex !== null && currentIndex >= 0) ? (currentIndex % count) : null;
   if (safeCurrent === null) {
-    return Math.floor(Math.random() * count);
+    return secureRandomInt(count);
   }
-  const offset = 1 + Math.floor(Math.random() * (count - 1));
+  const offset = 1 + secureRandomInt(count - 1);
   return (safeCurrent + offset) % count;
 }
 
