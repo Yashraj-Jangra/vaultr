@@ -13,7 +13,14 @@ import { db } from "@/db";
 import { vaultAttachments, vaultItems, userProfiles } from "@/db/schema";
 import { eq, and, count, sql } from "drizzle-orm";
 import { uploadAttachment, deleteAttachment } from "@/lib/storage";
+import { parseAttachmentUpload, AttachmentUploadValidationError } from "@/lib/attachmentPayload";
 import { randomUUID } from "crypto";
+import { z } from "zod";
+
+const AttachmentsQuerySchema = z.object({
+  all: z.enum(["0", "1"]).optional(),
+  vaultItemId: z.string().min(1).optional(),
+});
 
 const MAX_FILE_BYTES      = 25 * 1024 * 1024; // 25 MB (encrypted blob)
 const MAX_PER_VAULT_ITEM  = 10;               // max attachments per entry
@@ -25,41 +32,29 @@ export async function POST(req: NextRequest) {
   try {
     const user = await verifyUserToken(req);
 
-    let vaultItemId: string | null = null;
-    let encryptedName: string | null = null;
-    let mimeType: string = "application/octet-stream";
-    let bytes: ArrayBuffer | null = null;
-    let size: number = 0;
-
-    const contentType = req.headers.get("content-type") || "";
-    if (contentType.includes("multipart/form-data")) {
-      const formData       = await req.formData();
-      vaultItemId    = formData.get("vaultItemId") as string | null;
-      const encryptedFile  = formData.get("encryptedFile") as File | null;
-      encryptedName  = formData.get("encryptedName") as string | null;
-      mimeType       = (formData.get("mimeType") as string | null) ?? "application/octet-stream";
-      if (encryptedFile) {
-        bytes = await encryptedFile.arrayBuffer();
-        size = encryptedFile.size;
+    let parsed;
+    try {
+      parsed = await parseAttachmentUpload(req);
+    } catch (parseErr) {
+      if (parseErr instanceof AttachmentUploadValidationError) {
+        return NextResponse.json({ error: parseErr.message }, { status: 400 });
       }
-    } else {
-      vaultItemId = req.headers.get("x-vault-item-id");
-      const rawName = req.headers.get("x-encrypted-name");
-      if (rawName) encryptedName = decodeURIComponent(rawName);
-      mimeType = req.headers.get("x-mime-type") ?? "application/octet-stream";
-      bytes = await req.arrayBuffer();
-      size = bytes.byteLength;
+      throw parseErr;
     }
+    const vaultItemId = parsed.vaultItemId;
+    const storedEncryptedName = parsed.encryptedName;
+    const mimeType = parsed.mimeType;
+    const buffer = parsed.buffer;
+    const size = buffer.byteLength;
 
     // ── Field validation ─────────────────────────────────────────────────────
-    if (!vaultItemId || !bytes || size === 0 || !encryptedName) {
+    if (!vaultItemId || size === 0 || !storedEncryptedName) {
       return NextResponse.json(
         { error: "Missing required fields: vaultItemId, encryptedFile, encryptedName" },
         { status: 400 }
       );
     }
     const targetVaultItemId = vaultItemId;
-    const storedEncryptedName = encryptedName;
 
     // ── Vault item ownership check ────────────────────────────────────────────
     const [item] = await db
@@ -128,7 +123,6 @@ export async function POST(req: NextRequest) {
 
     // ── Upload to MinIO & Insert DB row (with atomic rollback) ────────────────
     const attachmentId = randomUUID();
-    const buffer = Buffer.from(bytes);
 
     let s3Key: string | null = null;
     try {
@@ -220,7 +214,35 @@ export async function POST(req: NextRequest) {
 export async function GET(req: NextRequest) {
   try {
     const user        = await verifyUserToken(req);
-    const vaultItemId = req.nextUrl.searchParams.get("vaultItemId");
+    const parsedQuery = AttachmentsQuerySchema.safeParse({
+      all: req.nextUrl.searchParams.get("all") ?? undefined,
+      vaultItemId: req.nextUrl.searchParams.get("vaultItemId") ?? undefined,
+    });
+    if (!parsedQuery.success) {
+      return NextResponse.json(
+        { error: "Invalid query parameters", details: parsedQuery.error.flatten().fieldErrors },
+        { status: 400 }
+      );
+    }
+    const all         = parsedQuery.data.all === "1";
+    const vaultItemId = parsedQuery.data.vaultItemId ?? null;
+
+    if (all) {
+      const attachments = await db
+        .select({
+          id:            vaultAttachments.id,
+          vaultItemId:   vaultAttachments.vaultItemId,
+          encryptedName: vaultAttachments.encryptedName,
+          mimeType:      vaultAttachments.mimeType,
+          sizeBytes:     vaultAttachments.sizeBytes,
+          createdAt:     vaultAttachments.createdAt,
+        })
+        .from(vaultAttachments)
+        .where(eq(vaultAttachments.userId, user.id))
+        .orderBy(vaultAttachments.createdAt);
+
+      return NextResponse.json({ attachments });
+    }
 
     if (!vaultItemId) {
       return NextResponse.json({ error: "Missing vaultItemId query param" }, { status: 400 });

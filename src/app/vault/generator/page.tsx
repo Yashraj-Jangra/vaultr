@@ -24,6 +24,7 @@ import {
   generatePassphrase,
   generatePin,
   generatePattern,
+  normalizeRandomOptions,
   scorePassword,
   type GeneratorMode,
   type RandomOptions,
@@ -31,7 +32,7 @@ import {
   type PinOptions,
   type PatternOptions,
   type StrengthResult,
-} from "@/lib/generator";
+} from "@vaultr/core";
 import { useVault, type Template } from "@/context/VaultContext";
 import { NewEntryDialog, type DecryptedPayload } from "@/components/vault/NewEntryDialog";
 
@@ -232,10 +233,12 @@ function Toggle({ on, onToggle }: { on: boolean; onToggle: () => void }) {
 
 function MinSpinner({
   value,
+  max,
   disabled,
   onChange,
 }: {
   value: number;
+  max: number;
   disabled: boolean;
   onChange: (v: number) => void;
 }) {
@@ -243,8 +246,9 @@ function MinSpinner({
     <div className={`flex items-center gap-1.5 ${disabled ? "opacity-20 pointer-events-none" : ""}`}>
       <button
         type="button"
+        disabled={value <= 0}
         onClick={() => onChange(Math.max(0, value - 1))}
-        className="w-5 h-5 rounded border border-[var(--border)] flex items-center justify-center text-neutral-500 hover:text-neutral-200 hover:border-neutral-600 transition-colors cursor-pointer text-xs select-none"
+        className="w-5 h-5 rounded border border-[var(--border)] flex items-center justify-center text-neutral-500 hover:text-neutral-200 hover:border-neutral-600 transition-colors cursor-pointer text-xs select-none disabled:opacity-30 disabled:cursor-not-allowed"
       >
         −
       </button>
@@ -253,8 +257,9 @@ function MinSpinner({
       </span>
       <button
         type="button"
-        onClick={() => onChange(Math.min(8, value + 1))}
-        className="w-5 h-5 rounded border border-[var(--border)] flex items-center justify-center text-neutral-500 hover:text-neutral-200 hover:border-neutral-600 transition-colors cursor-pointer text-xs select-none"
+        disabled={value >= max}
+        onClick={() => onChange(Math.min(max, value + 1))}
+        className="w-5 h-5 rounded border border-[var(--border)] flex items-center justify-center text-neutral-500 hover:text-neutral-200 hover:border-neutral-600 transition-colors cursor-pointer text-xs select-none disabled:opacity-30 disabled:cursor-not-allowed"
       >
         +
       </button>
@@ -431,6 +436,9 @@ export default function GeneratorPage() {
   }, [generate]);
 
   const pro = randOpts.pronounceable;
+  const updateRandOpts = useCallback((updater: (prev: RandomOptions) => RandomOptions) => {
+    setRandOpts((prev) => normalizeRandomOptions(updater(prev), 8));
+  }, []);
 
   const handleUseInVault = (pw: string) => {
     setTargetPassword(pw);
@@ -613,7 +621,7 @@ export default function GeneratorPage() {
                       min={6}
                       max={64}
                       value={randOpts.length}
-                      onChange={(e) => setRandOpts((p) => ({ ...p, length: +e.target.value }))}
+                      onChange={(e) => updateRandOpts((p) => ({ ...p, length: +e.target.value }))}
                       disabled={pro}
                       className="w-full accent-white cursor-pointer h-1.5 bg-neutral-800 rounded-lg appearance-none disabled:opacity-30"
                     />
@@ -625,7 +633,7 @@ export default function GeneratorPage() {
                           key={preset}
                           type="button"
                           disabled={pro}
-                          onClick={() => setRandOpts((p) => ({ ...p, length: preset }))}
+                          onClick={() => updateRandOpts((p) => ({ ...p, length: preset }))}
                           className={`px-2 py-0.5 rounded text-[11px] font-mono transition-colors cursor-pointer ${
                             randOpts.length === preset
                               ? "bg-neutral-100 text-neutral-900 font-bold"
@@ -651,7 +659,9 @@ export default function GeneratorPage() {
                   <div className={`transition-opacity duration-150 ${pro ? "opacity-25 pointer-events-none" : ""}`}>
                     <div className="px-5 pt-3.5 pb-1 flex items-center justify-between border-b border-neutral-900">
                       <span className="text-[10px] uppercase tracking-widest text-neutral-500 font-semibold">Character Sets</span>
-                      <span className="text-[10px] uppercase tracking-widest text-neutral-500 font-semibold">Guaranteed Min</span>
+                      <span className="text-[10px] uppercase tracking-widest text-neutral-500 font-semibold">
+                        Guaranteed Min ({(randOpts.useUpper ? randOpts.minUpper : 0) + (randOpts.useDigits ? randOpts.minDigits : 0) + (randOpts.useSymbols ? randOpts.minSymbols : 0)}/{randOpts.length})
+                      </span>
                     </div>
 
                     <div className="divide-y divide-neutral-900">
@@ -660,6 +670,12 @@ export default function GeneratorPage() {
                         const minVal  = cs.hasMin && cs.minKey
                           ? (randOpts[cs.minKey as keyof RandomOptions] as number)
                           : 0;
+                        const activeMinTotal =
+                          (randOpts.useUpper ? randOpts.minUpper : 0) +
+                          (randOpts.useDigits ? randOpts.minDigits : 0) +
+                          (randOpts.useSymbols ? randOpts.minSymbols : 0);
+                        const otherMins = activeMinTotal - (enabled ? minVal : 0);
+                        const maxForClass = Math.min(8, Math.max(0, randOpts.length - otherMins));
                         return (
                           <div
                             key={cs.key}
@@ -669,7 +685,7 @@ export default function GeneratorPage() {
                               <input
                                 type="checkbox"
                                 checked={enabled}
-                                onChange={() => setRandOpts((p) => ({ ...p, [cs.key]: !p[cs.key] }))}
+                                onChange={() => updateRandOpts((p) => ({ ...p, [cs.key]: !p[cs.key] }))}
                                 className="w-4 h-4 accent-neutral-100 rounded cursor-pointer"
                               />
                               <div>
@@ -681,8 +697,9 @@ export default function GeneratorPage() {
                             {cs.hasMin && cs.minKey ? (
                               <MinSpinner
                                 value={minVal}
+                                max={maxForClass}
                                 disabled={!enabled}
-                                onChange={(v) => setRandOpts((p) => ({ ...p, [cs.minKey!]: v }))}
+                                onChange={(v) => updateRandOpts((p) => ({ ...p, [cs.minKey!]: v }))}
                               />
                             ) : (
                               <span className="text-[11px] text-neutral-700">—</span>

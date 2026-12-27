@@ -4,11 +4,16 @@ import {
   deriveKey as coreDeriveKey,
   encrypt as coreEncrypt,
   decrypt as coreDecrypt,
+  VAULTR_KDF_ITERATIONS_V1,
 } from "@vaultr/core";
 
 // Derives an AES-GCM key from a password string using PBKDF2
-export const deriveKey = async (password: string, salt: string): Promise<CryptoKey> => {
-  const key = await coreDeriveKey(password, salt);
+export const deriveKey = async (
+  password: string,
+  salt: string,
+  iterations: number = VAULTR_KDF_ITERATIONS_V1
+): Promise<CryptoKey> => {
+  const key = await coreDeriveKey(password, salt, iterations);
   return key as CryptoKey;
 };
 

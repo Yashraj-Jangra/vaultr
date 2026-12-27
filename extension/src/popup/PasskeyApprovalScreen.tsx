@@ -115,7 +115,7 @@ export function PasskeyApprovalScreen({ requestId }: PasskeyApprovalScreenProps)
         <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 16 }}>
           <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
             <img
-              src="icons/vaultr-lock-dark-transparent-32.png"
+              src="icons/vaultr-lock-dark-solid-32.png"
               alt="VaultR"
               style={{ width: 20, height: 20, borderRadius: 5 }}
             />

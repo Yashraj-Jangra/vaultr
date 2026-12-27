@@ -79,7 +79,17 @@ function StrengthMeter({ pw }: { pw: string }) {
 }
 
 export function AuthScreen() {
-  const { signInAccount, registerAccount, signInWithGoogle, isLoading, serverUrl, setServerUrl } = useVaultStore();
+  const {
+    signInAccount,
+    registerAccount,
+    signInWithGoogle,
+    verifyTwoFactor,
+    clearTwoFactorPending,
+    twoFactorPending,
+    isLoading,
+    serverUrl,
+    setServerUrl,
+  } = useVaultStore();
 
   const [tab, setTab] = useState<Tab>("signin");
   const [email, setEmail] = useState("");
@@ -87,6 +97,8 @@ export function AuthScreen() {
   const [firstName, setFirstName] = useState("");
   const [username, setUsername] = useState("");
   const [showPass, setShowPass] = useState(false);
+  const [twoFactorCode, setTwoFactorCode] = useState("");
+  const [useBackupCode, setUseBackupCode] = useState(false);
   const [errorMsg, setErrorMsg] = useState("");
   const [showServerConfig, setShowServerConfig] = useState(false);
   const [serverInput, setServerInput] = useState(serverUrl || "");
@@ -177,6 +189,19 @@ export function AuthScreen() {
     }
   };
 
+  const handleVerifyTwoFactor = async () => {
+    if (!twoFactorCode.trim()) {
+      setErrorMsg("Enter your verification code.");
+      return;
+    }
+    setErrorMsg("");
+    try {
+      await verifyTwoFactor(twoFactorCode.trim(), useBackupCode);
+    } catch (err: any) {
+      setErrorMsg(err?.message || "Invalid two-factor code.");
+    }
+  };
+
   const isSignUp = tab === "signup";
 
   return (
@@ -233,32 +258,34 @@ export function AuthScreen() {
             )}
 
             {/* Tab switcher — matches web exactly */}
-            <View style={styles.tabSwitcher}>
-              <TouchableOpacity
-                style={[styles.tabBtn, tab === "signin" && styles.tabBtnActive]}
-                onPress={() => switchTab("signin")}
-                activeOpacity={0.8}
-              >
-                <LogOut size={13} color={tab === "signin" ? "#f4f4f5" : "#525252"} />
-                <Text style={[styles.tabBtnText, tab === "signin" && styles.tabBtnTextActive]}>
-                  Sign in
-                </Text>
-              </TouchableOpacity>
-              <TouchableOpacity
-                style={[styles.tabBtn, tab === "signup" && styles.tabBtnActive]}
-                onPress={() => switchTab("signup")}
-                activeOpacity={0.8}
-              >
-                <Plus size={13} color={tab === "signup" ? "#f4f4f5" : "#525252"} />
-                <Text style={[styles.tabBtnText, tab === "signup" && styles.tabBtnTextActive]}>
-                  Sign up
-                </Text>
-              </TouchableOpacity>
-            </View>
+            {!twoFactorPending && (
+              <View style={styles.tabSwitcher}>
+                <TouchableOpacity
+                  style={[styles.tabBtn, tab === "signin" && styles.tabBtnActive]}
+                  onPress={() => switchTab("signin")}
+                  activeOpacity={0.8}
+                >
+                  <LogOut size={13} color={tab === "signin" ? "#f4f4f5" : "#525252"} />
+                  <Text style={[styles.tabBtnText, tab === "signin" && styles.tabBtnTextActive]}>
+                    Sign in
+                  </Text>
+                </TouchableOpacity>
+                <TouchableOpacity
+                  style={[styles.tabBtn, tab === "signup" && styles.tabBtnActive]}
+                  onPress={() => switchTab("signup")}
+                  activeOpacity={0.8}
+                >
+                  <Plus size={13} color={tab === "signup" ? "#f4f4f5" : "#525252"} />
+                  <Text style={[styles.tabBtnText, tab === "signup" && styles.tabBtnTextActive]}>
+                    Sign up
+                  </Text>
+                </TouchableOpacity>
+              </View>
+            )}
 
             {/* Hero illustration — exact match with web auth page */}
             <Illustration
-              name={isSignUp ? "authentication_1evl" : "secure-login_m11a"}
+              name={twoFactorPending ? "two-factor-authentication_ofho" : isSignUp ? "authentication_1evl" : "secure-login_m11a"}
               width={200}
               height={140}
               style={{ alignSelf: "center", marginVertical: 8 }}
@@ -267,15 +294,92 @@ export function AuthScreen() {
             {/* Heading */}
             <View style={styles.headingWrap}>
               <Text style={styles.heading}>
-                {isSignUp ? "Create an account" : "Welcome back"}
+                {twoFactorPending
+                  ? "Two-Factor Verification"
+                  : isSignUp
+                  ? "Create an account"
+                  : "Welcome back"}
               </Text>
               <Text style={styles.subheading}>
-                {isSignUp
+                {twoFactorPending
+                  ? useBackupCode
+                    ? "Enter one of your single-use recovery backup codes."
+                    : "Enter the 6-digit code from your authenticator app."
+                  : isSignUp
                   ? "Set up your zero-knowledge vault."
                   : "Sign in to access your encrypted vault."}
               </Text>
             </View>
 
+            {twoFactorPending ? (
+              <>
+                {errorMsg ? (
+                  <View style={styles.errorPill}>
+                    <View style={styles.errorDot} />
+                    <Text style={styles.errorText}>{errorMsg}</Text>
+                  </View>
+                ) : null}
+
+                <View style={styles.inputWrap}>
+                  <TextInput
+                    style={styles.input}
+                    value={twoFactorCode}
+                    onChangeText={setTwoFactorCode}
+                    placeholder={useBackupCode ? "Backup code (e.g. aBcDe-12345)" : "6-digit code"}
+                    placeholderTextColor="#404040"
+                    keyboardType={useBackupCode ? "default" : "number-pad"}
+                    autoCapitalize="none"
+                    autoCorrect={false}
+                    editable={!isLoading}
+                    returnKeyType="done"
+                    onSubmitEditing={handleVerifyTwoFactor}
+                  />
+                  <View style={styles.inputIcon}>
+                    <Shield size={14} color="#525252" />
+                  </View>
+                </View>
+
+                <TouchableOpacity
+                  style={[styles.primaryBtn, isLoading && styles.primaryBtnDisabled]}
+                  onPress={handleVerifyTwoFactor}
+                  disabled={isLoading}
+                  activeOpacity={0.85}
+                >
+                  {isLoading ? (
+                    <ActivityIndicator size="small" color="#09090b" />
+                  ) : (
+                    <>
+                      <Text style={styles.primaryBtnText}>Verify &amp; Sign in</Text>
+                      <ArrowRight size={14} color="#09090b" />
+                    </>
+                  )}
+                </TouchableOpacity>
+
+                <View style={{ flexDirection: "row", justifyContent: "space-between", paddingVertical: 4 }}>
+                  <TouchableOpacity
+                    onPress={() => {
+                      setUseBackupCode((v) => !v);
+                      setTwoFactorCode("");
+                      setErrorMsg("");
+                    }}
+                  >
+                    <Text style={styles.footerLink}>
+                      {useBackupCode ? "Use authenticator code" : "Use backup code"}
+                    </Text>
+                  </TouchableOpacity>
+                  <TouchableOpacity
+                    onPress={() => {
+                      clearTwoFactorPending();
+                      setTwoFactorCode("");
+                      setErrorMsg("");
+                    }}
+                  >
+                    <Text style={styles.footerLink}>← Back</Text>
+                  </TouchableOpacity>
+                </View>
+              </>
+            ) : (
+              <>
             {/* Google Social Sign-In — matches web page (rendered if enabled on server) */}
             {isGoogleEnabled && (
               <>
@@ -405,6 +509,8 @@ export function AuthScreen() {
                 </>
               )}
             </TouchableOpacity>
+              </>
+            )}
 
             {/* Footer links */}
             <View style={styles.footerLinks}>

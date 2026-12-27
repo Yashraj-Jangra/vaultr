@@ -19,7 +19,12 @@ import { useVault } from "@/context/VaultContext";
 import { DynamicPreviewCanvas, detectCardBrand } from "./DialogPreviews";
 import { FolderSelect } from "./FolderSelect";
 import { CipherScrambleText } from "@/components/ui/CipherScrambleText";
-import { DEFAULT_CARD_EASTER_EGGS, getRandomEggIndex } from "@vaultr/core";
+import {
+  DEFAULT_CARD_EASTER_EGGS,
+  getRandomEggIndex,
+  generateRandom as coreGenerateRandom,
+  generatePassphrase as coreGeneratePassphrase,
+} from "@vaultr/core";
 
 // ── Types ────────────────────────────────────────────────────────────────────
 
@@ -72,20 +77,24 @@ const TEMPLATES: { id: Template; label: string; desc: string; icon: React.ReactN
 
 // ── Utilities ─────────────────────────────────────────────────────────────────
 
-const WORDS = ["apple","river","stone","eagle","brave","quiet","swift","bright","ocean","forest","cloud","spark","flame","frost","steel","glass","brass","crown","heart","storm","tiger","wolf","moon","star","light","shadow","wind","rain","snow","ice","fire","earth","wood","gold","silver","copper","iron","lead","zinc","tin"];
-
 function generatePassword(len: number, upper: boolean, lower: boolean, nums: boolean, syms: boolean): string {
-  const pool = [upper ? "ABCDEFGHIJKLMNOPQRSTUVWXYZ" : "", lower ? "abcdefghijklmnopqrstuvwxyz" : "", nums ? "0123456789" : "", syms ? "!@#$%^&*-_=+" : ""].join("");
-  if (!pool) return "";
-  const arr = new Uint32Array(len);
-  window.crypto.getRandomValues(arr);
-  return Array.from(arr).map(v => pool[v % pool.length]).join("");
+  if (!upper && !lower && !nums && !syms) return "";
+  return coreGenerateRandom({
+    length: len,
+    useLower: lower,
+    useUpper: upper,
+    useDigits: nums,
+    useSymbols: syms,
+    pronounceable: false,
+    minUpper: upper ? 1 : 0,
+    minDigits: nums ? 1 : 0,
+    minSymbols: syms ? 1 : 0,
+    exclude: "",
+  });
 }
 
 function generatePassphrase(): string {
-  const arr = new Uint32Array(4);
-  window.crypto.getRandomValues(arr);
-  return Array.from(arr).map(v => WORDS[v % WORDS.length]).join("-");
+  return coreGeneratePassphrase({ wordCount: 4, separator: "-", capitalize: false });
 }
 
 function getPasswordStrength(pw: string): { score: number; label: string; width: string; color: string } {

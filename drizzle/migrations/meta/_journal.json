@@ -71,6 +71,13 @@
       "when": 1793542826626,
       "tag": "0009_colossal_rattler",
       "breakpoints": true
+    },
+    {
+      "idx": 10,
+      "version": "7",
+      "when": 1798202234387,
+      "tag": "0010_kdf_iterations_and_salt",
+      "breakpoints": true
     }
   ]
 }

@@ -20,9 +20,9 @@ try {
   const QuickCryptoModule = require("react-native-quick-crypto");
   const QuickCrypto = QuickCryptoModule.default || QuickCryptoModule;
   if (QuickCrypto && QuickCrypto.pbkdf2) {
-    setCustomPbkdf2(async (password: string, salt: string) => {
+    setCustomPbkdf2(async (password: string, salt: string, iterations = 100000) => {
       return new Promise<Uint8Array>((resolve, reject) => {
-        QuickCrypto.pbkdf2(password, salt, 100000, 32, "sha256", (err: any, derivedKey: any) => {
+        QuickCrypto.pbkdf2(password, salt, iterations, 32, "sha256", (err: any, derivedKey: any) => {
           if (err) reject(err);
           else resolve(new Uint8Array(derivedKey));
         });

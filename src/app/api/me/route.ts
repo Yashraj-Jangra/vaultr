@@ -6,6 +6,8 @@ import { userProfiles } from "@/db/schema";
 import { eq } from "drizzle-orm";
 import { toPublicUrl } from "@/lib/storage";
 
+import { VAULTR_KDF_ITERATIONS_V1 } from "@vaultr/core";
+
 export const runtime = "nodejs";
 
 export async function GET(req: NextRequest) {
@@ -19,6 +21,8 @@ export async function GET(req: NextRequest) {
         displayName: userProfiles.displayName,
         storageUsedBytes: userProfiles.storageUsedBytes,
         storageQuotaBytes: userProfiles.storageQuotaBytes,
+        kdfIterations: userProfiles.kdfIterations,
+        kdfSalt: userProfiles.kdfSalt,
       })
       .from(userProfiles)
       .where(eq(userProfiles.userId, user.id))
@@ -41,6 +45,8 @@ export async function GET(req: NextRequest) {
       avatarUrl: image,
       storageUsedBytes: profile?.storageUsedBytes ?? 0,
       storageQuotaBytes: profile?.storageQuotaBytes ?? 104_857_600,
+      kdfIterations: profile?.kdfIterations ?? VAULTR_KDF_ITERATIONS_V1,
+      kdfSalt: profile?.kdfSalt ?? null,
     });
   } catch (err) {
     if (err instanceof Response) return err;
