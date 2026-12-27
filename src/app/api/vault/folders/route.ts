@@ -245,7 +245,7 @@ export async function PATCH(req: NextRequest) {
             WHEN starts_with(${vaultItems.folder}, ${fromPrefix}) THEN ${to} || substring(${vaultItems.folder} from ${fromLen})
             ELSE ${vaultItems.folder}
           END`,
-          updatedAt: new Date(),
+          updatedAt: sql`GREATEST(NOW(), COALESCE(${vaultItems.updatedAt}, to_timestamp(0)) + interval '1 millisecond')`,
         })
         .where(
           and(
@@ -290,16 +290,7 @@ export async function DELETE(req: NextRequest) {
 
     const name = parsed.data.name;
     const { disposition } = parsed.data;
-    const now = new Date();
     const namePrefix = `${name}/`;
-
-    let updatePayload: Partial<typeof vaultItems.$inferInsert>;
-
-    if (disposition === "trash") {
-      updatePayload = { deletedAt: now, updatedAt: now };
-    } else {
-      updatePayload = { folder: null, updatedAt: now };
-    }
 
     const { updatedCount, uniqueCustom } = await db.transaction(async (tx) => {
       // Lock user_profiles before vault_items to match the vault-wipe lock order
@@ -307,6 +298,12 @@ export async function DELETE(req: NextRequest) {
       const unique = await mutateStoredCustomFolders(tx, user.id, (currentCustom) =>
         currentCustom.filter((f) => f !== name && !f.startsWith(namePrefix))
       );
+
+      const monotonicUpdatedAt = sql`GREATEST(NOW(), COALESCE(${vaultItems.updatedAt}, to_timestamp(0)) + interval '1 millisecond')`;
+      const updatePayload =
+        disposition === "trash"
+          ? { deletedAt: new Date(), updatedAt: monotonicUpdatedAt }
+          : { folder: null, updatedAt: monotonicUpdatedAt };
 
       const updated = await tx
         .update(vaultItems)

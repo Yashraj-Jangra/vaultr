@@ -3,7 +3,7 @@ import { verifyAdminToken } from "@/lib/auth/verifyAdmin";
 import { spawn } from "child_process";
 import path from "path";
 import fs from "fs/promises";
-import { createWriteStream } from "fs";
+import { createWriteStream, existsSync } from "fs";
 import { createGzip } from "zlib";
 
 export async function POST(req: NextRequest) {
@@ -29,7 +29,10 @@ export async function POST(req: NextRequest) {
 
     const mapSslParamToMode = (value?: string): string | undefined => {
       if (!value) return undefined;
-      if (value === "true" || value === "1" || value === "require" || value === "no-verify") {
+      if (value === "true" || value === "1" || value === "require") {
+        return "verify-full";
+      }
+      if (value === "no-verify") {
         return "require";
       }
       if (value === "verify-full" || value === "verify-ca" || value === "prefer" || value === "allow") {
@@ -42,6 +45,25 @@ export async function POST(req: NextRequest) {
     };
 
     const resolvedSslMode = sslMode || mapSslParamToMode(sslParam);
+    const requiresCertVerification =
+      resolvedSslMode === "verify-full" || resolvedSslMode === "verify-ca";
+    const resolvedSslRootCert =
+      sslRootCert ||
+      process.env.PGSSLROOTCERT ||
+      process.env.NODE_EXTRA_CA_CERTS ||
+      (requiresCertVerification
+        ? ["/etc/ssl/certs/ca-certificates.crt", "/etc/ssl/cert.pem"].find((p) => existsSync(p))
+        : undefined);
+
+    if (!sslMode && (sslParam === "true" || sslParam === "1" || sslParam === "require") && !resolvedSslRootCert) {
+      return NextResponse.json(
+        {
+          error:
+            "Cannot verify PostgreSQL TLS certificate for backup: configure sslmode/sslrootcert in DATABASE_URL or set PGSSLROOTCERT.",
+        },
+        { status: 500 }
+      );
+    }
 
     const backupsDir = path.join(process.cwd(), "backups");
     await fs.mkdir(backupsDir, { recursive: true });
@@ -61,7 +83,7 @@ export async function POST(req: NextRequest) {
           PGPASSWORD: pgPassword,
           PGDATABASE: pgDatabase,
           ...(resolvedSslMode ? { PGSSLMODE: resolvedSslMode } : {}),
-          ...(sslRootCert ? { PGSSLROOTCERT: sslRootCert } : {}),
+          ...(resolvedSslRootCert ? { PGSSLROOTCERT: resolvedSslRootCert } : {}),
           ...(sslCert ? { PGSSLCERT: sslCert } : {}),
           ...(sslKey ? { PGSSLKEY: sslKey } : {}),
         };

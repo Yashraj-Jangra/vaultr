@@ -98,7 +98,10 @@ export async function PATCH(
       return NextResponse.json({ error: "Item not found" }, { status: 404 });
     }
 
-    return NextResponse.json({ item });
+    return NextResponse.json(
+      { item },
+      { headers: { "X-Vaultr-Conditional-Write": "1" } }
+    );
   } catch (err) {
     if (err instanceof Response) return err;
     console.error("[PATCH /api/vault/items/[id]]", err);
@@ -114,9 +117,13 @@ export async function DELETE(
     const user = await verifyUserToken(req);
     const { id } = await params;
 
+    const hasExpectedUpdatedAt = req.nextUrl.searchParams.has("expectedUpdatedAt");
     const expectedUpdatedAtParam = req.nextUrl.searchParams.get("expectedUpdatedAt");
     let expectedUpdatedAtIso: string | null = null;
-    if (expectedUpdatedAtParam) {
+    if (hasExpectedUpdatedAt) {
+      if (!expectedUpdatedAtParam || !expectedUpdatedAtParam.trim()) {
+        return NextResponse.json({ error: "Invalid expectedUpdatedAt timestamp" }, { status: 400 });
+      }
       const parsedExpected = new Date(expectedUpdatedAtParam);
       if (Number.isNaN(parsedExpected.getTime())) {
         return NextResponse.json({ error: "Invalid expectedUpdatedAt timestamp" }, { status: 400 });
@@ -126,6 +133,19 @@ export async function DELETE(
 
     if (expectedUpdatedAtIso) {
       const txResult = await db.transaction(async (tx) => {
+        // Lock user_profiles before vault_items to match folder mutations and vault wipe.
+        await tx
+          .insert(userProfiles)
+          .values({ userId: user.id })
+          .onConflictDoNothing({ target: userProfiles.userId });
+
+        await tx
+          .select({ userId: userProfiles.userId })
+          .from(userProfiles)
+          .where(eq(userProfiles.userId, user.id))
+          .for("update")
+          .limit(1);
+
         const [locked] = await tx
           .select({ id: vaultItems.id })
           .from(vaultItems)
@@ -149,8 +169,11 @@ export async function DELETE(
 
         if (!match) return { status: 409 as const, totalAttachmentBytes: 0 };
 
-        const [sizeRow] = await tx
-          .select({ total: sum(vaultAttachments.sizeBytes) })
+        const [attRow] = await tx
+          .select({
+            attCount: sql<number>`cast(count(*) as integer)`,
+            total: sum(vaultAttachments.sizeBytes),
+          })
           .from(vaultAttachments)
           .where(
             and(
@@ -158,20 +181,15 @@ export async function DELETE(
               eq(vaultAttachments.userId, user.id)
             )
           );
-        const totalBytes = Number(sizeRow?.total ?? 0);
+        const attCount = Number(attRow?.attCount ?? 0);
+        if (attCount > 0) {
+          // Never cascade-delete an item that gained attachments after creation.
+          return { status: 409 as const, totalAttachmentBytes: 0 };
+        }
 
         await tx
           .delete(vaultItems)
           .where(and(eq(vaultItems.id, id), eq(vaultItems.userId, user.id)));
-
-        if (totalBytes > 0) {
-          await tx
-            .update(userProfiles)
-            .set({
-              storageUsedBytes: sql`GREATEST(${userProfiles.storageUsedBytes} - ${totalBytes}, 0)`,
-            })
-            .where(eq(userProfiles.userId, user.id));
-        }
 
         await tx
           .insert(configStats)
@@ -181,7 +199,7 @@ export async function DELETE(
             set: { totalEntries: sql`GREATEST(${configStats.totalEntries} - 1, 0)` },
           });
 
-        return { status: 200 as const, totalAttachmentBytes: totalBytes };
+        return { status: 200 as const, totalAttachmentBytes: 0 };
       });
 
       if (txResult.status === 404) {

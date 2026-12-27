@@ -1921,40 +1921,89 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
                   sendResponse({ error: "Passkey request was cancelled or expired." });
                   break;
                 }
-                const updatedItem = await api.updateItem(existingItem.id, {
-                  encryptedBlob,
-                  tags,
-                  template: "login",
-                });
+                const { item: updatedItem, supportsConditionalWrite } = await api.updateItemWithMeta(
+                  existingItem.id,
+                  {
+                    encryptedBlob,
+                    tags,
+                    template: "login",
+                  }
+                );
                 if (!isStillActive()) {
-                  const rawUpdatedAt = (updatedItem as { updatedAt?: string; updated_at?: string })?.updatedAt
-                    ?? (updatedItem as { updated_at?: string })?.updated_at;
-                  const committedUpdatedAt =
-                    rawUpdatedAt && !Number.isNaN(new Date(rawUpdatedAt).getTime())
-                      ? new Date(rawUpdatedAt).toISOString()
+                  const getItemUpdatedAtIso = (item: VaultItem | undefined): string | undefined => {
+                    const raw =
+                      (item as { updatedAt?: string; updated_at?: string } | undefined)?.updatedAt ??
+                      (item as { updated_at?: string } | undefined)?.updated_at;
+                    return raw && !Number.isNaN(new Date(raw).getTime())
+                      ? new Date(raw).toISOString()
                       : undefined;
+                  };
+                  const getItemBlob = (item: VaultItem | undefined): string | undefined =>
+                    (item as { encryptedBlob?: string; encrypted_blob?: string } | undefined)?.encryptedBlob ??
+                    (item as { encrypted_blob?: string } | undefined)?.encrypted_blob;
+
+                  const committedUpdatedAt = getItemUpdatedAtIso(updatedItem);
                   let rollbackOk = false;
-                  if (committedUpdatedAt) {
-                    try {
-                      await api.updateItem(previousSnapshot.id, {
-                        encryptedBlob: previousSnapshot.encryptedBlob,
-                        tags: previousSnapshot.tags,
-                        template: previousSnapshot.template,
-                        expectedUpdatedAt: committedUpdatedAt,
-                      });
-                      rollbackOk = true;
-                    } catch (rollbackErr: any) {
-                      if (rollbackErr?.status === 409 || rollbackErr?.status === 404) {
-                        // A newer edit or delete superseded our cancelled save; preserve current server state.
-                        rollbackOk = true;
-                      } else {
+                  if (supportsConditionalWrite && committedUpdatedAt) {
+                    const previousHadPasskeyTag = previousSnapshot.tags.includes("passkey");
+                    const reconcileRestore = async (
+                      targetUpdatedAt: string,
+                      mergeTagsFrom?: string[],
+                      templateOverride?: VaultItem["template"]
+                    ): Promise<"restored" | "conflict" | "failed"> => {
+                      try {
+                        const restoredTags = mergeTagsFrom
+                          ? previousHadPasskeyTag
+                            ? Array.from(new Set([...mergeTagsFrom, "passkey"]))
+                            : mergeTagsFrom.filter((t) => t !== "passkey")
+                          : previousSnapshot.tags;
+                        await api.updateItem(previousSnapshot.id, {
+                          encryptedBlob: previousSnapshot.encryptedBlob,
+                          tags: restoredTags,
+                          template: templateOverride || previousSnapshot.template,
+                          expectedUpdatedAt: targetUpdatedAt,
+                        });
+                        return "restored";
+                      } catch (rollbackErr: any) {
+                        if (rollbackErr?.status === 404) return "restored";
+                        if (rollbackErr?.status === 409) return "conflict";
                         console.error("[VaultR Passkey] Failed to restore previous passkey after cancellation:", rollbackErr);
+                        return "failed";
+                      }
+                    };
+
+                    const firstAttempt = await reconcileRestore(committedUpdatedAt);
+                    if (firstAttempt === "restored") {
+                      rollbackOk = true;
+                    } else if (firstAttempt === "conflict") {
+                      try {
+                        const currentItems = await api.getItems();
+                        const currentItem = currentItems.find((i) => i.id === previousSnapshot.id);
+                        const currentUpdatedAt = getItemUpdatedAtIso(currentItem);
+                        if (!currentItem) {
+                          rollbackOk = true;
+                        } else if (getItemBlob(currentItem) !== encryptedBlob) {
+                          // Another writer replaced the encrypted payload; preserve the newer edit.
+                          rollbackOk = true;
+                        } else if (currentUpdatedAt) {
+                          // Metadata-only update bumped updatedAt; retry restoring our snapshot while preserving metadata.
+                          const secondAttempt = await reconcileRestore(
+                            currentUpdatedAt,
+                            currentItem.tags || [],
+                            currentItem.template
+                          );
+                          rollbackOk = secondAttempt === "restored";
+                        }
+                      } catch (reconcileErr) {
+                        console.error("[VaultR Passkey] Failed to reconcile cancelled passkey restore:", reconcileErr);
                       }
                     }
                   }
                   sendResponse({
                     error: rollbackOk
                       ? "Passkey request was cancelled or expired."
+                      : !supportsConditionalWrite
+                      ? "Passkey request was cancelled; automatic rollback is unavailable on this server version."
                       : "Passkey request was cancelled; previous passkey could not be restored automatically.",
                   });
                   break;
@@ -1974,7 +2023,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
                   sendResponse({ error: "Passkey request was cancelled or expired." });
                   break;
                 }
-                const newItem = await api.createItem({
+                const { item: newItem, supportsConditionalWrite } = await api.createItemWithMeta({
                   name: req.rpName || req.verifiedRpId,
                   domain: req.verifiedRpId,
                   template: "login",
@@ -1982,31 +2031,63 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
                   encryptedBlob,
                 });
                 if (!isStillActive()) {
-                  const rawUpdatedAt = (newItem as { updatedAt?: string; updated_at?: string })?.updatedAt
-                    ?? (newItem as { updated_at?: string })?.updated_at;
-                  const committedUpdatedAt =
-                    rawUpdatedAt && !Number.isNaN(new Date(rawUpdatedAt).getTime())
-                      ? new Date(rawUpdatedAt).toISOString()
+                  const getItemUpdatedAtIso = (item: VaultItem | undefined): string | undefined => {
+                    const raw =
+                      (item as { updatedAt?: string; updated_at?: string } | undefined)?.updatedAt ??
+                      (item as { updated_at?: string } | undefined)?.updated_at;
+                    return raw && !Number.isNaN(new Date(raw).getTime())
+                      ? new Date(raw).toISOString()
                       : undefined;
+                  };
+                  const getItemBlob = (item: VaultItem | undefined): string | undefined =>
+                    (item as { encryptedBlob?: string; encrypted_blob?: string } | undefined)?.encryptedBlob ??
+                    (item as { encrypted_blob?: string } | undefined)?.encrypted_blob;
+
+                  const committedUpdatedAt = getItemUpdatedAtIso(newItem);
                   let rollbackOk = false;
-                  if (committedUpdatedAt) {
-                    try {
-                      await api.hardDeleteItem(newItem.id, {
-                        expectedUpdatedAt: committedUpdatedAt,
-                      });
-                      rollbackOk = true;
-                    } catch (rollbackErr: any) {
-                      if (rollbackErr?.status === 409 || rollbackErr?.status === 404) {
-                        // Item was edited or removed after creation; preserve current server state.
-                        rollbackOk = true;
-                      } else {
+                  if (supportsConditionalWrite && committedUpdatedAt) {
+                    const tryDelete = async (targetUpdatedAt: string): Promise<"deleted" | "conflict" | "failed"> => {
+                      try {
+                        await api.hardDeleteItem(newItem.id, {
+                          expectedUpdatedAt: targetUpdatedAt,
+                        });
+                        return "deleted";
+                      } catch (rollbackErr: any) {
+                        if (rollbackErr?.status === 404) return "deleted";
+                        if (rollbackErr?.status === 409) return "conflict";
                         console.error("[VaultR Passkey] Failed to remove orphaned passkey after cancellation:", rollbackErr);
+                        return "failed";
+                      }
+                    };
+
+                    const firstAttempt = await tryDelete(committedUpdatedAt);
+                    if (firstAttempt === "deleted") {
+                      rollbackOk = true;
+                    } else if (firstAttempt === "conflict") {
+                      try {
+                        const currentItems = await api.getItems();
+                        const currentItem = currentItems.find((i) => i.id === newItem.id);
+                        const currentUpdatedAt = getItemUpdatedAtIso(currentItem);
+                        if (!currentItem) {
+                          rollbackOk = true;
+                        } else if (getItemBlob(currentItem) !== encryptedBlob) {
+                          // Item payload was edited after creation; preserve the user's newer changes.
+                          rollbackOk = true;
+                        } else if (currentUpdatedAt) {
+                          // Server still refuses conditional DELETE with 409 if an attachment was added.
+                          const secondAttempt = await tryDelete(currentUpdatedAt);
+                          rollbackOk = secondAttempt === "deleted";
+                        }
+                      } catch (reconcileErr) {
+                        console.error("[VaultR Passkey] Failed to reconcile cancelled passkey delete:", reconcileErr);
                       }
                     }
                   }
                   sendResponse({
                     error: rollbackOk
                       ? "Passkey request was cancelled or expired."
+                      : !supportsConditionalWrite
+                      ? "Passkey request was cancelled; automatic rollback is unavailable on this server version."
                       : "Passkey request was cancelled; created passkey could not be removed automatically.",
                   });
                   break;

@@ -86,7 +86,10 @@ export async function POST(req: NextRequest) {
       })
       .catch(() => {}); // non-fatal
 
-    return NextResponse.json({ item }, { status: 201 });
+    return NextResponse.json(
+      { item },
+      { status: 201, headers: { "X-Vaultr-Conditional-Write": "1" } }
+    );
   } catch (err) {
     if (err instanceof Response) return err;
     console.error("[POST /api/vault/items]", err);

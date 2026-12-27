@@ -260,8 +260,8 @@ export function VaultProvider({ children }: { children: React.ReactNode }) {
       return;
     }
 
-    // Initial fetch
-    fetchItems();
+    // Initial fetch (forced so a superseded in-flight fetch during user switch cannot stall loading)
+    fetchItems(true);
 
     // SSE stream with turnover resilience
     let es: EventSource | null = null;
