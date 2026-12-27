@@ -15,6 +15,12 @@ import { eq, and, count, sql } from "drizzle-orm";
 import { uploadAttachment, deleteAttachment } from "@/lib/storage";
 import { parseAttachmentUpload, AttachmentUploadValidationError } from "@/lib/attachmentPayload";
 import { randomUUID } from "crypto";
+import { z } from "zod";
+
+const AttachmentsQuerySchema = z.object({
+  all: z.enum(["0", "1"]).optional(),
+  vaultItemId: z.string().min(1).optional(),
+});
 
 const MAX_FILE_BYTES      = 25 * 1024 * 1024; // 25 MB (encrypted blob)
 const MAX_PER_VAULT_ITEM  = 10;               // max attachments per entry
@@ -208,8 +214,18 @@ export async function POST(req: NextRequest) {
 export async function GET(req: NextRequest) {
   try {
     const user        = await verifyUserToken(req);
-    const all         = req.nextUrl.searchParams.get("all") === "1";
-    const vaultItemId = req.nextUrl.searchParams.get("vaultItemId");
+    const parsedQuery = AttachmentsQuerySchema.safeParse({
+      all: req.nextUrl.searchParams.get("all") ?? undefined,
+      vaultItemId: req.nextUrl.searchParams.get("vaultItemId") ?? undefined,
+    });
+    if (!parsedQuery.success) {
+      return NextResponse.json(
+        { error: "Invalid query parameters", details: parsedQuery.error.flatten().fieldErrors },
+        { status: 400 }
+      );
+    }
+    const all         = parsedQuery.data.all === "1";
+    const vaultItemId = parsedQuery.data.vaultItemId ?? null;
 
     if (all) {
       const attachments = await db

@@ -86,7 +86,7 @@ import { ImportPreviewModal } from "@/components/vault/ImportPreviewModal";
 
 export default function DataSettingsPage() {
   const { user } = useAuth();
-  const { items, ensureKdfParams, encryptData, decryptItem, batchAction, fetchItems } = useVault();
+  const { items, isLocked, ensureKdfParams, encryptData, decryptItem, batchAction, fetchItems } = useVault();
 
   // Export state
   const [exporting, setExporting] = useState(false);
@@ -301,6 +301,9 @@ export default function DataSettingsPage() {
       const validItems = parsed.items.filter((i: any) => i.payload !== undefined || i.encryptedBlob);
       const legacyItems = validItems.filter((i: any) => i.payload === undefined && i.encryptedBlob);
       if (legacyItems.length > 0) {
+        if (isLocked) {
+          throw new Error("Unlock your vault before restoring a legacy encrypted backup.");
+        }
         try {
           await decryptItem(legacyItems[0].encryptedBlob);
         } catch {

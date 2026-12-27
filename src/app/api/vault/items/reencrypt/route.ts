@@ -4,7 +4,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { verifyUserToken } from "@/lib/auth/verifyUser";
 import { db } from "@/db";
 import { userProfiles, vaultAttachments, vaultItems, verification } from "@/db/schema";
-import { eq, and, inArray, like, lt, sql } from "drizzle-orm";
+import { eq, and, inArray, lt, sql } from "drizzle-orm";
 import { z } from "zod";
 import { randomUUID } from "crypto";
 import { verifyStagedAttachmentToken, type StagedAttachmentClaim } from "@/lib/rotationStageToken";
@@ -106,12 +106,15 @@ export async function POST(req: NextRequest) {
           .where(
             inArray(verification.identifier, [manifestIdent])
           );
+        const rotationPrefix = `rot-items:${user.id}:${payload.rotationId}:`;
+        const userItemsPrefix = `rot-items:${user.id}:`;
+        const userManifestPrefix = `rot-manifest:${user.id}:`;
         const expiredRotationBatches = await tx
           .select({ identifier: verification.identifier })
           .from(verification)
           .where(
             and(
-              like(verification.identifier, `rot-items:${user.id}:${payload.rotationId}:%`),
+              sql<boolean>`starts_with(${verification.identifier}, ${rotationPrefix})`,
               lt(verification.expiresAt, now)
             )
           )
@@ -121,7 +124,7 @@ export async function POST(req: NextRequest) {
         if ((manifestRow && manifestRow.expiresAt < now) || expiredRotationBatches.length > 0) {
           await tx
             .delete(verification)
-            .where(like(verification.identifier, `rot-items:${user.id}:${payload.rotationId}:%`));
+            .where(sql<boolean>`starts_with(${verification.identifier}, ${rotationPrefix})`);
           await tx.delete(verification).where(eq(verification.identifier, manifestIdent));
           throw new RotationHttpError(409, "Staged rotation expired; please restart rotation.");
         }
@@ -129,10 +132,10 @@ export async function POST(req: NextRequest) {
         // Prune unrelated expired item/manifest records cleanly
         await tx
           .delete(verification)
-          .where(and(like(verification.identifier, `rot-items:${user.id}:%`), lt(verification.expiresAt, now)));
+          .where(and(sql<boolean>`starts_with(${verification.identifier}, ${userItemsPrefix})`, lt(verification.expiresAt, now)));
         await tx
           .delete(verification)
-          .where(and(like(verification.identifier, `rot-manifest:${user.id}:%`), lt(verification.expiresAt, now)));
+          .where(and(sql<boolean>`starts_with(${verification.identifier}, ${userManifestPrefix})`, lt(verification.expiresAt, now)));
 
         if (payload.totalBatches !== undefined) {
           if (manifestRow) {
@@ -231,9 +234,10 @@ export async function POST(req: NextRequest) {
       const itemMap = new Map<string, string>();
       if (rotationId) {
         const manifestIdent = `rot-manifest:${user.id}:${rotationId}`;
+        const rotationPrefix = `rot-items:${user.id}:${rotationId}:`;
         const [manifestRows, stagedRows] = await Promise.all([
           tx.delete(verification).where(eq(verification.identifier, manifestIdent)).returning(),
-          tx.delete(verification).where(like(verification.identifier, `rot-items:${user.id}:${rotationId}:%`)).returning(),
+          tx.delete(verification).where(sql<boolean>`starts_with(${verification.identifier}, ${rotationPrefix})`).returning(),
         ]);
 
         let manifestTotalBatches: number | null = null;
