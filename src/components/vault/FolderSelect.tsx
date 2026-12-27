@@ -169,11 +169,11 @@ export function FolderSelect({
     if (!trimmed) { setCreating(false); return; }
     const opId = ++createOpRef.current;
     try {
-      await addCustomFolder(trimmed);
+      const canonical = await addCustomFolder(trimmed);
       if (createOpRef.current !== opId) {
         return;
       }
-      onChange(trimmed);
+      onChange(canonical || trimmed);
       setNewFolderName("");
       setCreating(false);
       setOpen(false);

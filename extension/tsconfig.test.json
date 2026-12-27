@@ -1,0 +1,23 @@
+{
+  "compilerOptions": {
+    "target": "ES2020",
+    "module": "CommonJS",
+    "moduleResolution": "node",
+    "baseUrl": ".",
+    "rootDir": "..",
+    "outDir": ".test-dist",
+    "strict": true,
+    "skipLibCheck": true,
+    "esModuleInterop": true,
+    "paths": {
+      "@vaultr/core": ["../packages/core/src/index.ts"]
+    }
+  },
+  "include": [
+    "../packages/core/src/**/*.ts",
+    "src/services/url-safety.ts",
+    "src/services/pin.ts",
+    "src/background/webauthn-security.ts",
+    "tests/**/*.ts"
+  ]
+}

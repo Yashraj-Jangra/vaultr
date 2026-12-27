@@ -45,6 +45,8 @@ services:
 
       # MinIO Attachments bucket
       - MINIO_BUCKET_ATTACHMENTS=${MINIO_BUCKET_ATTACHMENTS:-attachments}
+    volumes:
+      - backupsdata:/app/backups
     depends_on:
       postgres:
         condition: service_healthy
@@ -101,6 +103,8 @@ volumes:
     name: vaultr_pgdata
   miniodata:
     name: vaultr_miniodata
+  backupsdata:
+    name: vaultr_backupsdata
 
 networks:
   vaultr_net:

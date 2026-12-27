@@ -4,7 +4,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { verifyUserToken } from "@/lib/auth/verifyUser";
 import { db } from "@/db";
 import { vaultItems } from "@/db/schema";
-import { eq, and } from "drizzle-orm";
+import { eq, and, sql } from "drizzle-orm";
 import { z } from "zod";
 
 // ── Validation ────────────────────────────────────────────────────────────────
@@ -45,7 +45,10 @@ export async function POST(req: NextRequest) {
         for (const item of batch) {
           await tx
             .update(vaultItems)
-            .set({ encryptedBlob: item.encryptedBlob, updatedAt: new Date() })
+            .set({
+              encryptedBlob: item.encryptedBlob,
+              updatedAt: sql`GREATEST(NOW(), COALESCE(${vaultItems.updatedAt}, to_timestamp(0)) + interval '1 millisecond')`,
+            })
             .where(and(eq(vaultItems.id, item.id), eq(vaultItems.userId, user.id)));
         }
       });

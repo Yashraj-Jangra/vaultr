@@ -94,7 +94,7 @@ export const vaultItems = pgTable("vault_items", {
   folder:         text("folder"),
   template:       text("template").default("login"),  // login | card | address | profile | note
   createdAt:      timestamp("created_at",      { withTimezone: true }).defaultNow(),
-  updatedAt:      timestamp("updated_at",      { withTimezone: true }),
+  updatedAt:      timestamp("updated_at",      { withTimezone: true }).defaultNow(),
   lastAccessedAt: timestamp("last_accessed_at",{ withTimezone: true }),
   favorite:       boolean("favorite").default(false),
   hasTotp:        boolean("has_totp").default(false),

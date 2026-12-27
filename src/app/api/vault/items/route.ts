@@ -58,6 +58,7 @@ export async function POST(req: NextRequest) {
     }
     const data = parsed.data;
 
+    const now = new Date();
     const [item] = await db
       .insert(vaultItems)
       .values({
@@ -70,7 +71,8 @@ export async function POST(req: NextRequest) {
         favorite:      data.favorite,
         hasTotp:       data.hasTotp,
         tags:          data.tags,
-        createdAt:     new Date(),
+        createdAt:     now,
+        updatedAt:     now,
       })
       .returning();
 
@@ -84,7 +86,10 @@ export async function POST(req: NextRequest) {
       })
       .catch(() => {}); // non-fatal
 
-    return NextResponse.json({ item }, { status: 201 });
+    return NextResponse.json(
+      { item },
+      { status: 201, headers: { "X-Vaultr-Conditional-Write": "1" } }
+    );
   } catch (err) {
     if (err instanceof Response) return err;
     console.error("[POST /api/vault/items]", err);

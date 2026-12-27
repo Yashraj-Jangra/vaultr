@@ -55,7 +55,7 @@ interface VaultState {
   // Folder Actions
   loadFolders?: () => Promise<void>;
   createFolder?: (name: string) => Promise<void>;
-  addCustomFolder: (folderPath: string) => Promise<void>;
+  addCustomFolder: (folderPath: string) => Promise<string>;
   renameFolder: (from: string, to: string) => Promise<void>;
   deleteFolder: (name: string, disposition?: "uncategorize" | "trash") => Promise<void>;
 
@@ -855,29 +855,42 @@ export const useVaultStore = create<VaultState>((set, get) => ({
 
   addCustomFolder: async (folderPath: string) => {
     const trimmed = folderPath.trim();
-    if (!trimmed) return;
+    if (!trimmed) return "";
     const { customFolders, accountUser, isOnline } = get();
     if (!isOnline) {
       throw new Error("Internet connection is required to create folders.");
     }
     const api = getApiClient();
-    await api.createFolder(trimmed);
+    const res = await api.createFolder(trimmed);
 
-    const parts = trimmed.split("/").filter(Boolean);
-    const toAdd: string[] = [];
-    let curr = "";
-    for (const p of parts) {
-      curr = curr ? `${curr}/${p}` : p;
-      toAdd.push(curr);
+    const canonical =
+      typeof res?.folder === "string" && res.folder.trim()
+        ? res.folder.trim()
+        : trimmed.split("/").map((s) => s.trim()).filter(Boolean).join("/");
+
+    let next: string[];
+    if (Array.isArray(res?.customFolders)) {
+      next = Array.from(
+        new Set<string>(res.customFolders.filter((f): f is string => typeof f === "string" && Boolean(f)))
+      ).sort();
+    } else {
+      const parts = canonical.split("/").filter(Boolean);
+      const toAdd: string[] = [];
+      let curr = "";
+      for (const p of parts) {
+        curr = curr ? `${curr}/${p}` : p;
+        toAdd.push(curr);
+      }
+      next = Array.from(new Set<string>([...customFolders, ...toAdd])).sort();
     }
 
-    const next = Array.from(new Set([...customFolders, ...toAdd])).sort();
     set({ customFolders: next });
     if (accountUser?.id) {
       try {
         await AsyncStorage.setItem(`vaultr_custom_folders_${accountUser.id}`, JSON.stringify(next));
       } catch {}
     }
+    return canonical;
   },
 
   renameFolder: async (from: string, to: string) => {
@@ -885,8 +898,11 @@ export const useVaultStore = create<VaultState>((set, get) => ({
     if (!isOnline) {
       throw new Error("Internet connection is required to rename folders.");
     }
+    const normTo = to.split("/").map((s) => s.trim()).filter(Boolean).join("/");
+    if (!from || !normTo || from === normTo) return;
+
     const api = getApiClient();
-    await api.renameFolder(from, to);
+    const res = await api.renameFolder(from, normTo);
 
     const fromPrefix = `${from}/`;
     const fromLen = from.length;
@@ -894,22 +910,29 @@ export const useVaultStore = create<VaultState>((set, get) => ({
     const updatedItems = items.map((item) => {
       if (!item.folder) return item;
       if (item.folder === from) {
-        return { ...item, folder: to, updatedAt: new Date().toISOString() };
+        return { ...item, folder: normTo, updatedAt: new Date().toISOString() };
       }
       if (item.folder.startsWith(fromPrefix)) {
         const sub = item.folder.slice(fromLen);
-        return { ...item, folder: `${to}${sub}`, updatedAt: new Date().toISOString() };
+        return { ...item, folder: `${normTo}${sub}`, updatedAt: new Date().toISOString() };
       }
       return item;
     });
 
-    const updatedCustom = customFolders.map((f) => {
-      if (f === from) return to;
-      if (f.startsWith(fromPrefix)) return `${to}${f.slice(fromLen)}`;
-      return f;
-    });
+    const nextCustom = Array.isArray(res?.customFolders)
+      ? Array.from(
+          new Set<string>(res.customFolders.filter((f): f is string => typeof f === "string" && Boolean(f)))
+        ).sort()
+      : Array.from(
+          new Set<string>(
+            customFolders.map((f) => {
+              if (f === from) return normTo;
+              if (f.startsWith(fromPrefix)) return `${normTo}${f.slice(fromLen)}`;
+              return f;
+            })
+          )
+        ).sort();
 
-    const nextCustom = Array.from(new Set(updatedCustom)).sort();
     set({ items: updatedItems, customFolders: nextCustom });
     await cacheVaultItems(updatedItems, accountUser?.id);
     if (accountUser?.id) {

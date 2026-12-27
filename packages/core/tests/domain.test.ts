@@ -43,6 +43,8 @@ describe("domain host extraction (CR-6 & URL canonicalization)", () => {
     assert.equal(extractDomainHost("data:text/html,<h1>x</h1>"), "");
     assert.equal(extractDomainHost("mailto:user@example.com"), "");
     assert.equal(extractDomainHost("androidapp://com.example.app"), "");
+    assert.equal(extractDomainHost("https://chrome.google.com/webstore"), "chrome.google.com");
+    assert.equal(extractDomainHost("https://edge.microsoft.com/addons"), "edge.microsoft.com");
   });
 
   it("strips thousands of trailing dots in linear time without ReDoS", () => {

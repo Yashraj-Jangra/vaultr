@@ -7,6 +7,7 @@ import { eq, sql } from "drizzle-orm";
 import * as schema from "@/db/schema";
 import { auditLog } from "@/lib/auditLog";
 import { getClientIp } from "@/lib/getClientIp";
+import { isSecretColumnEditable, redactRow, redactValueForAudit } from "@/lib/adminDbSafety";
 
 const tableMap: Record<string, any> = {
   "vault_items": schema.vaultItems,
@@ -47,7 +48,7 @@ export async function GET(
     const rows = await db.select().from(dbTable).where(eq(pkCol, id)).limit(1);
     if (rows.length === 0) return NextResponse.json({ error: "Not found" }, { status: 404 });
 
-    return NextResponse.json(rows[0]);
+    return NextResponse.json(redactRow(table, rows[0] as Record<string, unknown>));
   } catch (err) {
     if (err instanceof Response) return err;
     console.error(`[admin/database/[table]/[id] GET]`, err);
@@ -71,7 +72,15 @@ export async function PATCH(
     const pkCol = getPrimaryKeyCol(dbTable);
     if (!pkCol) return NextResponse.json({ error: "No primary key defined" }, { status: 400 });
 
-    const body = await req.json();
+    let body: Record<string, any>;
+    try {
+      body = await req.json();
+    } catch {
+      return NextResponse.json({ error: "Invalid JSON request body" }, { status: 400 });
+    }
+    if (!body || typeof body !== "object" || Array.isArray(body)) {
+      return NextResponse.json({ error: "Invalid request payload" }, { status: 400 });
+    }
 
     // Prevent editing immutable tables
     if (table === "audit_logs") {
@@ -89,6 +98,12 @@ export async function PATCH(
 
     for (const key of Object.keys(body)) {
       if (key in dbTable && dbTable[key] !== pkCol) {
+        if (!isSecretColumnEditable(table, key)) {
+          return NextResponse.json(
+            { error: `Column "${key}" on table "${table}" cannot be edited directly.` },
+            { status: 403 }
+          );
+        }
         let val = body[key];
         
         // Drizzle's timestamp columns expect Date objects, but JSON gives us strings.
@@ -101,7 +116,11 @@ export async function PATCH(
         }
 
         updates[key] = val;
-        metaChanges.push({ field: key, oldVal: oldRow[key], newVal: body[key] });
+        metaChanges.push({
+          field: key,
+          oldVal: redactValueForAudit(table, key, oldRow[key]),
+          newVal: redactValueForAudit(table, key, body[key]),
+        });
       }
     }
 
@@ -127,7 +146,7 @@ export async function PATCH(
       }
     });
 
-    return NextResponse.json({ success: true, updates });
+    return NextResponse.json({ success: true, updates: redactRow(table, updates) });
   } catch (err) {
     if (err instanceof Response) return err;
     console.error(`[admin/database/[table]/[id] PATCH]`, err);
@@ -159,7 +178,7 @@ export async function DELETE(
     // Get row for audit
     const oldRows = await db.select().from(dbTable).where(eq(pkCol, id)).limit(1);
     if (oldRows.length === 0) return NextResponse.json({ error: "Not found" }, { status: 404 });
-    const oldRow = oldRows[0];
+    const oldRow = redactRow(table, oldRows[0] as Record<string, unknown>);
 
     await db.delete(dbTable).where(eq(pkCol, id));
 

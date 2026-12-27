@@ -10,11 +10,12 @@
  */
 
 import { betterAuth } from "better-auth";
+import { APIError } from "better-auth/api";
 import { drizzleAdapter } from "better-auth/adapters/drizzle";
 import { db } from "@/db";
 import { admin, twoFactor, bearer } from "better-auth/plugins";
 import * as schema from "@/db/schema";
-import { user as userTable, configSystem } from "@/db/schema";
+import { user as userTable, userProfiles, configSystem } from "@/db/schema";
 import { eq } from "drizzle-orm";
 import * as os from "os";
 import {
@@ -172,6 +173,33 @@ export const auth = betterAuth({
     // cookieCache disabled to ensure instant cross-device session revocation
     cookieCache: {
       enabled: false,
+    },
+  },
+
+  // ── Database Hooks ──────────────────────────────────────────────────────────
+  databaseHooks: {
+    session: {
+      create: {
+        before: async (session) => {
+          const [[profile], [usr]] = await Promise.all([
+            db
+              .select({ disabled: userProfiles.disabled })
+              .from(userProfiles)
+              .where(eq(userProfiles.userId, session.userId))
+              .limit(1),
+            db
+              .select({ banned: userTable.banned })
+              .from(userTable)
+              .where(eq(userTable.id, session.userId))
+              .limit(1),
+          ]);
+          if (profile?.disabled || usr?.banned) {
+            throw new APIError("FORBIDDEN", {
+              message: "Account has been disabled",
+            });
+          }
+        },
+      },
     },
   },
 

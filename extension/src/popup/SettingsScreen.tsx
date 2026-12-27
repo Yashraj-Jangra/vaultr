@@ -36,6 +36,7 @@ import {
   CheckCircle2,
 } from "lucide-react";
 import { AccountInfo, resolveAvatarUrl } from "./App";
+import { sanitizeServerUrl } from "../services/url-safety";
 import {
   VAULTR_EDITION,
   VAULTR_VERSION,
@@ -332,7 +333,17 @@ export function SettingsScreen({
   const [pinSetupConfirm, setPinSetupConfirm] = useState("");
   const [pinModalError, setPinModalError] = useState("");
   const [pinSetupSaving, setPinSetupSaving] = useState(false);
+  const [pinVerifying, setPinVerifying] = useState(false);
   const [pinMsg, setPinMsg] = useState<{ text: string; ok: boolean } | null>(null);
+  const bioVerifyOpRef = useRef(0);
+  const pinVerifyOpRef = useRef(0);
+
+  useEffect(() => {
+    return () => {
+      bioVerifyOpRef.current += 1;
+      pinVerifyOpRef.current += 1;
+    };
+  }, []);
 
   // Themes & Appearance state (all default ON)
   const [activeTheme, setActiveTheme] = useState<"dark" | "light" | "midnight">(currentTheme);
@@ -343,6 +354,7 @@ export function SettingsScreen({
   // About section state
   const [url, setUrl] = useState(serverUrl);
   const [saved, setSaved] = useState(false);
+  const [urlError, setUrlError] = useState("");
   const [updateChecking, setUpdateChecking] = useState(false);
   const [latestRelease, setLatestRelease] = useState<GithubReleaseInfo | null>(null);
   const [updateLastChecked, setUpdateLastChecked] = useState<number | null>(null);
@@ -616,16 +628,36 @@ export function SettingsScreen({
       }
       return;
     }
+    bioVerifyOpRef.current += 1;
+    setBioEnrolling(false);
     setShowPasswordPrompt(true);
     setPromptPassword("");
     setBioError("");
   };
 
   const executeBiometricEnrollment = async (password: string) => {
+    const opId = ++bioVerifyOpRef.current;
     setBioEnrolling(true);
     setBioError("");
     try {
+      const verifyRes = await new Promise<{ valid?: boolean; error?: string }>((resolve) => {
+        chrome.runtime.sendMessage({ type: "VERIFY_MASTER_PASSWORD", password }, (res) => {
+          if (chrome.runtime.lastError) {
+            resolve({ valid: false, error: chrome.runtime.lastError.message });
+            return;
+          }
+          resolve(res || { valid: false });
+        });
+      });
+      if (opId !== bioVerifyOpRef.current) return;
+
+      if (!verifyRes?.valid) {
+        setBioError(verifyRes?.error || "Incorrect master password.");
+        return;
+      }
+
       const cred = await enrollBiometricUnlock(password);
+      if (opId !== bioVerifyOpRef.current) return;
       if (typeof chrome !== "undefined" && chrome.storage?.local) {
         await chrome.storage.local.set({
           vaultr_biometric_enrolled: true,
@@ -637,13 +669,17 @@ export function SettingsScreen({
           },
         });
       }
+      if (opId !== bioVerifyOpRef.current) return;
       setBiometricsEnrolled(true);
       setShowPasswordPrompt(false);
       setPromptPassword("");
     } catch (err: any) {
+      if (opId !== bioVerifyOpRef.current) return;
       setBioError(err?.message || "Biometric authentication failed or was cancelled.");
     } finally {
-      setBioEnrolling(false);
+      if (opId === bioVerifyOpRef.current) {
+        setBioEnrolling(false);
+      }
     }
   };
 
@@ -659,6 +695,8 @@ export function SettingsScreen({
       }
       return;
     }
+    pinVerifyOpRef.current += 1;
+    setPinVerifying(false);
     setPinSetupStep("prompt_password");
     setPinPromptPw("");
     setPinActivePassword("");
@@ -668,17 +706,44 @@ export function SettingsScreen({
     setShowPinSetupModal(true);
   };
 
-  const handleVerifyPromptPassword = () => {
+  const handleVerifyPromptPassword = async () => {
     if (!pinPromptPw) {
       setPinModalError("Master password is required.");
       return;
     }
-    setPinActivePassword(pinPromptPw);
-    setPinPromptPw("");
+    if (pinVerifying) return;
+    const opId = ++pinVerifyOpRef.current;
+    const enteredPassword = pinPromptPw;
+    setPinVerifying(true);
     setPinModalError("");
-    setPinSetupStep("choose_pin");
-    setPinSetupFirst("");
-    setPinSetupConfirm("");
+    try {
+      const res = await new Promise<{ valid?: boolean; error?: string }>((resolve) => {
+        chrome.runtime.sendMessage({ type: "VERIFY_MASTER_PASSWORD", password: enteredPassword }, (resp) => {
+          if (chrome.runtime.lastError) {
+            resolve({ valid: false, error: chrome.runtime.lastError.message });
+            return;
+          }
+          resolve(resp || { valid: false });
+        });
+      });
+      if (opId !== pinVerifyOpRef.current) return;
+
+      if (!res?.valid) {
+        setPinModalError(res?.error || "Incorrect master password.");
+        return;
+      }
+
+      setPinActivePassword(enteredPassword);
+      setPinPromptPw("");
+      setPinModalError("");
+      setPinSetupStep("choose_pin");
+      setPinSetupFirst("");
+      setPinSetupConfirm("");
+    } finally {
+      if (opId === pinVerifyOpRef.current) {
+        setPinVerifying(false);
+      }
+    }
   };
 
   const handleSaveNewPin = async () => {
@@ -701,7 +766,11 @@ export function SettingsScreen({
     setPinSetupSaving(true);
     setPinModalError("");
     try {
-      await setupPin(pinSetupConfirm, pinActivePassword);
+      const result = await setupPin(pinSetupConfirm, pinActivePassword, serverUrl);
+      if (!result?.success) {
+        setPinModalError(result?.error || "Failed to configure PIN.");
+        return;
+      }
       setPinEnabled(true);
       setPinLength(pinSetupLength);
       setShowPinSetupModal(false);
@@ -718,6 +787,8 @@ export function SettingsScreen({
   };
 
   const handleStartChangePin = () => {
+    pinVerifyOpRef.current += 1;
+    setPinVerifying(false);
     setPinSetupStep("prompt_password");
     setPinPromptPw("");
     setPinActivePassword("");
@@ -731,7 +802,7 @@ export function SettingsScreen({
     setAutoLockMinutes(minutes);
     if (typeof chrome !== "undefined" && chrome.storage?.local) {
       chrome.storage.local.set({ autolock_minutes: minutes });
-      chrome.runtime?.sendMessage({ type: "SET_AUTOLOCK", minutes });
+      chrome.runtime?.sendMessage({ type: "SET_AUTO_LOCK", minutes });
     }
   };
 
@@ -745,8 +816,14 @@ export function SettingsScreen({
 
   const handleSaveUrl = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!url) return;
-    await onUpdateServerUrl(url);
+    const cleaned = sanitizeServerUrl(url);
+    if (!cleaned) {
+      setUrlError("Enter a valid https:// or http:// VaultR server URL.");
+      return;
+    }
+    setUrlError("");
+    setUrl(cleaned);
+    await onUpdateServerUrl(cleaned);
     setSaved(true);
     setTimeout(() => setSaved(false), 2000);
   };
@@ -761,13 +838,15 @@ export function SettingsScreen({
   };
 
   const openSite = (path = "") => {
-    const cleanServer = serverUrl.replace(/\/+$/, "");
+    const cleanServer = sanitizeServerUrl(serverUrl) || "https://vaultr.cvweb.qzz.io";
     const cleanPath = path.startsWith("/") ? path : `/${path}`;
     const targetUrl = path ? `${cleanServer}${cleanPath}` : cleanServer;
+    const validatedTarget = sanitizeServerUrl(targetUrl);
+    if (!validatedTarget) return;
     if (typeof chrome !== "undefined" && chrome.tabs) {
-      chrome.tabs.create({ url: targetUrl });
+      chrome.tabs.create({ url: validatedTarget });
     } else {
-      window.open(targetUrl, "_blank");
+      window.open(validatedTarget, "_blank", "noopener,noreferrer");
     }
   };
 
@@ -990,6 +1069,7 @@ export function SettingsScreen({
     );
   };
 
+  const avatarUri = resolveAvatarUrl(accountInfo.image || (accountInfo as any).avatarUrl, serverUrl);
   const currentSession = sessions.find((s) => s.isCurrent);
   const otherSessions = sessions.filter((s) => !s.isCurrent);
 
@@ -1022,9 +1102,9 @@ export function SettingsScreen({
             }}
             title="Manage Account on VaultR"
           >
-            {resolveAvatarUrl(accountInfo.image || (accountInfo as any).avatarUrl, serverUrl) ? (
+            {avatarUri ? (
               <img
-                src={resolveAvatarUrl(accountInfo.image || (accountInfo as any).avatarUrl, serverUrl)!}
+                src={avatarUri}
                 alt=""
                 style={{
                   width: 48,
@@ -2018,7 +2098,10 @@ export function SettingsScreen({
                         type="text"
                         className="form-input"
                         value={url}
-                        onChange={(e) => setUrl(e.target.value)}
+                        onChange={(e) => {
+                          setUrl(e.target.value);
+                          if (urlError) setUrlError("");
+                        }}
                         placeholder="https://vaultr.yourdomain.com"
                         style={{ flex: 1, height: 36, fontSize: 12, borderRadius: 10 }}
                       />
@@ -2030,6 +2113,9 @@ export function SettingsScreen({
                         {saved ? "Saved" : "Save"}
                       </button>
                     </div>
+                    {urlError && (
+                      <div style={{ fontSize: 11, color: "#f87171", marginTop: 6 }}>{urlError}</div>
+                    )}
                   </form>
                   <button
                     className="btn btn-ghost"
@@ -2436,18 +2522,27 @@ export function SettingsScreen({
               type="password"
               className="form-input"
               value={promptPassword}
-              onChange={(e) => setPromptPassword(e.target.value)}
+              onChange={(e) => {
+                setPromptPassword(e.target.value);
+                if (bioError) setBioError("");
+              }}
               placeholder="Master password"
               autoFocus
               style={{ width: "100%", height: 38, fontSize: 12 }}
             />
+            {bioError && (
+              <div style={{ fontSize: 11, color: "#f87171" }}>{bioError}</div>
+            )}
             <div style={{ display: "flex", gap: 8 }}>
               <button
                 className="btn btn-ghost"
                 style={{ flex: 1, height: 34, fontSize: 11, justifyContent: "center" }}
                 onClick={() => {
+                  bioVerifyOpRef.current += 1;
+                  setBioEnrolling(false);
                   setShowPasswordPrompt(false);
                   setPromptPassword("");
+                  setBioError("");
                 }}
               >
                 Cancel
@@ -2555,8 +2650,11 @@ export function SettingsScreen({
                     className="btn btn-ghost"
                     style={{ flex: 1, height: 34, fontSize: 11.5, justifyContent: "center" }}
                     onClick={() => {
+                      pinVerifyOpRef.current += 1;
+                      setPinVerifying(false);
                       setShowPinSetupModal(false);
                       setPinPromptPw("");
+                      setPinActivePassword("");
                       setPinModalError("");
                     }}
                   >
@@ -2566,10 +2664,10 @@ export function SettingsScreen({
                     type="button"
                     className="btn btn-primary"
                     style={{ flex: 1, height: 34, fontSize: 11.5, justifyContent: "center" }}
-                    disabled={!pinPromptPw}
+                    disabled={!pinPromptPw || pinVerifying}
                     onClick={handleVerifyPromptPassword}
                   >
-                    Continue
+                    {pinVerifying ? "Verifying..." : "Continue"}
                   </button>
                 </div>
               </div>
@@ -2623,7 +2721,11 @@ export function SettingsScreen({
                     className="btn btn-ghost"
                     style={{ height: 30, fontSize: 11, color: "var(--neutral-500)", padding: "0 14px" }}
                     onClick={() => {
+                      pinVerifyOpRef.current += 1;
+                      setPinVerifying(false);
                       setShowPinSetupModal(false);
+                      setPinPromptPw("");
+                      setPinActivePassword("");
                       setPinSetupFirst("");
                       setPinSetupConfirm("");
                       setPinModalError("");
@@ -2664,7 +2766,11 @@ export function SettingsScreen({
                     className="btn btn-ghost"
                     style={{ height: 30, fontSize: 11, color: "var(--neutral-500)", padding: "0 10px" }}
                     onClick={() => {
+                      pinVerifyOpRef.current += 1;
+                      setPinVerifying(false);
                       setShowPinSetupModal(false);
+                      setPinPromptPw("");
+                      setPinActivePassword("");
                       setPinSetupFirst("");
                       setPinSetupConfirm("");
                       setPinModalError("");

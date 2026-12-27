@@ -175,6 +175,15 @@ export async function POST(req: NextRequest) {
           })
           .returning();
 
+        // Advance the parent item's revision so conditional undo deletes cannot
+        // cascade-remove an item that gained an attachment after creation.
+        await tx
+          .update(vaultItems)
+          .set({
+            updatedAt: sql`GREATEST(NOW(), COALESCE(${vaultItems.updatedAt}, to_timestamp(0)) + interval '1 millisecond')`,
+          })
+          .where(and(eq(vaultItems.id, targetVaultItemId), eq(vaultItems.userId, user.id)));
+
         return created;
       });
 

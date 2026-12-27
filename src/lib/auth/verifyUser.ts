@@ -58,7 +58,7 @@ export async function verifyUserToken(req: NextRequest): Promise<UserPayload> {
     .where(eq(userProfiles.userId, sessionResult.user.id))
     .limit(1);
 
-  if (profile?.disabled) {
+  if (profile?.disabled || (sessionResult.user as { banned?: boolean | null }).banned) {
     throw new Response(
       JSON.stringify({ error: "Forbidden — account has been disabled" }),
       { status: 403, headers: { "Content-Type": "application/json" } }

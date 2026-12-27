@@ -1,22 +1,22 @@
-import React, { useState, useEffect, useMemo } from "react";
+import React, { useState, useEffect, useMemo, useCallback } from "react";
 import { VaultItem, isWebPageUrl } from "@vaultr/core";
 import { UnlockScreen } from "./UnlockScreen";
 import { VaultScreen } from "./VaultScreen";
 import { GeneratorScreen } from "./GeneratorScreen";
 import { SettingsScreen, applyPopupWidth, SettingsSubNav } from "./SettingsScreen";
 import { NewEntryForm } from "./NewEntryForm";
+import { PasskeyApprovalScreen } from "./PasskeyApprovalScreen";
 import { Shield, Wand2, Settings, Lock, RefreshCw, ChevronLeft, ExternalLink } from "lucide-react";
 import { getActiveWebTab } from "../services/tabs";
+import {
+  DEFAULT_SERVER_URL,
+  normalizeServerUrlOrDefault,
+  sanitizeAvatarUrl,
+} from "../services/url-safety";
 import "./popup.css";
 
 export function resolveAvatarUrl(url?: string, serverUrl?: string) {
-  if (!url) return "";
-  if (url.startsWith("http://") || url.startsWith("https://") || url.startsWith("data:")) {
-    return url;
-  }
-  const cleanServer = (serverUrl || "https://vaultr.cvweb.qzz.io").replace(/\/+$/, "");
-  const cleanPath = url.startsWith("/") ? url : `/${url}`;
-  return `${cleanServer}${cleanPath}`;
+  return sanitizeAvatarUrl(url, serverUrl);
 }
 
 class ErrorBoundary extends React.Component<{children: React.ReactNode}, {hasError: boolean, error: Error | null}> {
@@ -44,9 +44,16 @@ export interface AccountInfo {
 }
 
 export function App() {
-  const isPopout = typeof window !== "undefined" && new URLSearchParams(window.location.search).get("mode") === "popout";
+  const searchParams = typeof window !== "undefined" ? new URLSearchParams(window.location.search) : null;
+  const modeParam = searchParams?.get("mode") || "";
+  const passkeyRequestId = searchParams?.get("requestId") || "";
+  if (modeParam === "passkey" && passkeyRequestId) {
+    return <PasskeyApprovalScreen requestId={passkeyRequestId} />;
+  }
+
+  const isPopout = modeParam === "popout";
   const [isUnlocked, setIsUnlocked] = useState(false);
-  const [serverUrl, setServerUrl] = useState("https://vaultr.cvweb.qzz.io");
+  const [serverUrl, setServerUrl] = useState(DEFAULT_SERVER_URL);
   const [items, setItems] = useState<VaultItem[]>([]);
   const [folders, setFolders] = useState<string[]>([]);
   const [activeTab, setActiveTab] = useState<Tab>("vault");
@@ -67,6 +74,17 @@ export function App() {
     favorite?: boolean;
   } | null>(null);
 
+  const clearUnlockedState = useCallback(() => {
+    setIsUnlocked(false);
+    setItems([]);
+    setFolders([]);
+    setAccountInfo({});
+    setIsNewEntryOpen(false);
+    setEditingItem(null);
+    setSettingsSubNav(null);
+    setActiveTab("vault");
+  }, []);
+
   const combinedFolders = useMemo(() => {
     const set = new Set<string>(folders);
     items.forEach((i) => {
@@ -74,6 +92,22 @@ export function App() {
     });
     return Array.from(set).sort();
   }, [folders, items]);
+
+  const revalidateLockStatus = useCallback(() => {
+    if (typeof chrome === "undefined" || !chrome.runtime?.sendMessage) return;
+    chrome.runtime.sendMessage({ type: "GET_STATUS" }, (res) => {
+      if (chrome.runtime.lastError || !res) {
+        clearUnlockedState();
+        return;
+      }
+      if (!res.isUnlocked) {
+        clearUnlockedState();
+      }
+      if (res.serverUrl) {
+        setServerUrl(normalizeServerUrlOrDefault(res.serverUrl));
+      }
+    });
+  }, [clearUnlockedState]);
 
   useEffect(() => {
     if (isPopout) {
@@ -101,20 +135,46 @@ export function App() {
     chrome.runtime.sendMessage({ type: "GET_STATUS" }, (res) => {
       if (chrome.runtime.lastError) { setLoading(false); return; }
       if (res) {
-        setIsUnlocked(res.isUnlocked);
-        setServerUrl(res.serverUrl || "https://vaultr.cvweb.qzz.io");
+        setIsUnlocked(Boolean(res.isUnlocked));
+        setServerUrl(normalizeServerUrlOrDefault(res.serverUrl));
         if (res.isUnlocked) {
           fetchItems();
           fetchAccountInfo();
+        } else {
+          clearUnlockedState();
         }
       }
       setLoading(false);
     });
-  }, []);
+
+    const handleRuntimeMessage = (msg: any) => {
+      if (msg?.type === "VAULT_LOCKED") {
+        clearUnlockedState();
+      }
+    };
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === "visible") {
+        revalidateLockStatus();
+      }
+    };
+
+    chrome.runtime?.onMessage?.addListener?.(handleRuntimeMessage);
+    window.addEventListener("focus", revalidateLockStatus);
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+    return () => {
+      chrome.runtime?.onMessage?.removeListener?.(handleRuntimeMessage);
+      window.removeEventListener("focus", revalidateLockStatus);
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
+    };
+  }, [isPopout, clearUnlockedState, revalidateLockStatus]);
 
   const fetchItems = () => {
     chrome.runtime.sendMessage({ type: "GET_ITEMS" }, (res) => {
       if (chrome.runtime.lastError) return;
+      if (res?.error === "Vault is locked") {
+        clearUnlockedState();
+        return;
+      }
       if (res?.items) {
         setItems(res.items);
       }
@@ -131,6 +191,10 @@ export function App() {
   const fetchAccountInfo = () => {
     chrome.runtime.sendMessage({ type: "GET_ACCOUNT_INFO" }, (res) => {
       if (chrome.runtime.lastError) return;
+      if (res?.account === null) {
+        clearUnlockedState();
+        return;
+      }
       if (res?.account) {
         setAccountInfo(res.account);
       }
@@ -162,25 +226,27 @@ export function App() {
     });
 
   const handleLock = () => {
+    clearUnlockedState();
     chrome.runtime.sendMessage({ type: "LOCK" }, () => {
-      if (chrome.runtime.lastError) return;
-      setIsUnlocked(false);
-      setItems([]);
-      setFolders([]);
-      setAccountInfo({});
-      setIsNewEntryOpen(false);
-      setEditingItem(null);
+      void chrome.runtime.lastError;
     });
   };
 
   const handleUpdateServerUrl = (url: string): Promise<void> =>
     new Promise((resolve) => {
-      chrome.runtime.sendMessage({ type: "SET_SERVER_URL", serverUrl: url }, () => {
+      chrome.runtime.sendMessage({ type: "SET_SERVER_URL", serverUrl: url }, (res) => {
         if (chrome.runtime.lastError) {
           resolve();
           return;
         }
-        setServerUrl(url);
+        if (res?.serverUrl) {
+          setServerUrl(normalizeServerUrlOrDefault(res.serverUrl));
+        } else {
+          setServerUrl(normalizeServerUrlOrDefault(url));
+        }
+        if (res?.locked) {
+          clearUnlockedState();
+        }
         resolve();
       });
     });
@@ -212,6 +278,11 @@ export function App() {
           reject(new Error(chrome.runtime.lastError.message || "Failed to decrypt item"));
           return;
         }
+        if (res?.error === "Vault is locked") {
+          clearUnlockedState();
+          reject(new Error("Vault is locked"));
+          return;
+        }
         const payload = res?.decrypted ?? res?.payload;
         if (payload) {
           resolve(payload);
@@ -231,6 +302,20 @@ export function App() {
   };
 
   const handleAutofill = async (cred: { username?: string; password?: string; name?: string }) => {
+    const status = await new Promise<{ isUnlocked?: boolean } | null>((resolve) => {
+      chrome.runtime.sendMessage({ type: "GET_STATUS" }, (res) => {
+        if (chrome.runtime.lastError || !res) {
+          resolve(null);
+          return;
+        }
+        resolve(res);
+      });
+    });
+    if (!status?.isUnlocked) {
+      clearUnlockedState();
+      return;
+    }
+
     const tab = await getActiveWebTab();
     if (tab?.id) {
       chrome.tabs.sendMessage(tab.id, { type: "AUTOFILL_CREDENTIAL", credential: cred }, () => {

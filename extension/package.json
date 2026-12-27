@@ -5,6 +5,7 @@
   "scripts": {
     "build": "webpack --mode production",
     "dev": "webpack --mode development --watch",
+    "test": "tsc -p tsconfig.test.json && node --require ./tests/register-core.cjs --test .test-dist/extension/tests/*.test.js",
     "package": "npm run build && powershell -Command \"Compress-Archive -Path dist/* -DestinationPath vaultr-extension.zip -Force\""
   },
   "dependencies": {
