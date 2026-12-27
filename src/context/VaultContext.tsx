@@ -176,8 +176,21 @@ export function VaultProvider({ children }: { children: React.ReactNode }) {
     itemsRef.current = items;
   }, [items]);
 
-  const enqueueFolderOp = useCallback(<T,>(op: () => Promise<T>): Promise<T> => {
-    const run = folderOpChainRef.current.then(op, op);
+  const enqueueFolderOp = useCallback(<T,>(
+    uid: string,
+    op: (signal: AbortSignal) => Promise<T>
+  ): Promise<T> => {
+    const signal = getVaultAuthSignal(uid);
+    if (!signal || signal.aborted) {
+      return Promise.reject(new DOMException("Auth session changed.", "AbortError"));
+    }
+    const invoke = () => {
+      if (signal.aborted) {
+        throw new DOMException("Auth session changed.", "AbortError");
+      }
+      return op(signal);
+    };
+    const run = folderOpChainRef.current.then(invoke, invoke);
     folderOpChainRef.current = run.then(
       () => undefined,
       () => undefined
@@ -574,15 +587,20 @@ export function VaultProvider({ children }: { children: React.ReactNode }) {
 
   const addCustomFolder = useCallback(async (folderPath: string): Promise<string> => {
     const trimmed = folderPath.trim();
-    if (!trimmed) return "";
+    const uid = user?.id;
+    if (!trimmed || !uid) return "";
 
-    return enqueueFolderOp(async () => {
+    return enqueueFolderOp(uid, async (signal) => {
       folderOpSeqRef.current += 1;
       const res = await apiFetch("/api/vault/folders", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ name: trimmed }),
+        signal,
       });
+      if (signal.aborted) {
+        throw new DOMException("Auth session changed.", "AbortError");
+      }
 
       const canonicalFolder =
         typeof res?.folder === "string" && res.folder.trim()
@@ -590,6 +608,7 @@ export function VaultProvider({ children }: { children: React.ReactNode }) {
           : trimmed.split("/").map((s) => s.trim()).filter(Boolean).join("/");
 
       setCustomFolders((prev) => {
+        if (signal.aborted) return prev;
         let next: string[];
         if (Array.isArray(res?.customFolders)) {
           next = toUniqueSortedFolders(res.customFolders);
@@ -610,25 +629,31 @@ export function VaultProvider({ children }: { children: React.ReactNode }) {
 
       return canonicalFolder;
     });
-  }, [CUSTOM_FOLDERS_KEY, enqueueFolderOp]);
+  }, [user?.id, CUSTOM_FOLDERS_KEY, enqueueFolderOp]);
 
   const renameFolder = useCallback(async (from: string, to: string): Promise<string> => {
     const normTo = to.split("/").map((s) => s.trim()).filter(Boolean).join("/");
-    if (!user?.id || !from || !normTo || from === normTo) return normTo;
+    const uid = user?.id;
+    if (!uid || !from || !normTo || from === normTo) return normTo;
 
-    return enqueueFolderOp(async () => {
+    return enqueueFolderOp(uid, async (signal) => {
       folderOpSeqRef.current += 1;
       const res = await apiFetch("/api/vault/folders", {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ from, to: normTo }),
+        signal,
       });
+      if (signal.aborted) {
+        throw new DOMException("Auth session changed.", "AbortError");
+      }
 
       const canonicalTo =
         typeof res?.to === "string" && res.to.trim() ? res.to.trim() : normTo;
 
       // Update customFolders from canonical server list when returned, or preserve raw source matching
       setCustomFolders((prev) => {
+        if (signal.aborted) return prev;
         let unique: string[];
         if (Array.isArray(res?.customFolders)) {
           unique = toUniqueSortedFolders(res.customFolders);
@@ -651,21 +676,27 @@ export function VaultProvider({ children }: { children: React.ReactNode }) {
       fetchItems(true);
       return canonicalTo;
     });
-  }, [user, fetchItems, CUSTOM_FOLDERS_KEY, enqueueFolderOp]);
+  }, [user?.id, fetchItems, CUSTOM_FOLDERS_KEY, enqueueFolderOp]);
 
   const deleteFolder = useCallback(async (name: string, disposition: "uncategorize" | "trash" = "uncategorize") => {
-    if (!user?.id) return;
+    const uid = user?.id;
+    if (!uid) return;
 
-    return enqueueFolderOp(async () => {
+    return enqueueFolderOp(uid, async (signal) => {
       folderOpSeqRef.current += 1;
       const res = await apiFetch("/api/vault/folders", {
         method: "DELETE",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ name, disposition }),
+        signal,
       });
+      if (signal.aborted) {
+        throw new DOMException("Auth session changed.", "AbortError");
+      }
 
       // Remove folder and all its subfolders from customFolders
       setCustomFolders((prev) => {
+        if (signal.aborted) return prev;
         const next = Array.isArray(res?.customFolders)
           ? toUniqueSortedFolders(res.customFolders)
           : prev.filter((f) => f !== name && !f.startsWith(`${name}/`));
@@ -678,7 +709,7 @@ export function VaultProvider({ children }: { children: React.ReactNode }) {
 
       fetchItems(true);
     });
-  }, [user, fetchItems, CUSTOM_FOLDERS_KEY, enqueueFolderOp]);
+  }, [user?.id, fetchItems, CUSTOM_FOLDERS_KEY, enqueueFolderOp]);
 
   const decryptItem = useCallback(async (blob: string): Promise<string> => {
     if (!cryptoKey) throw new Error("Vault is locked");

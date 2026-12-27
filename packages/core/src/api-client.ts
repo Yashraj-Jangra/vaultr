@@ -99,7 +99,10 @@ export class VaultrApiClient {
   }
 
   /** Update an existing vault item by ID. */
-  async updateItem(id: string, patch: Partial<VaultItem>): Promise<VaultItem> {
+  async updateItem(
+    id: string,
+    patch: Partial<VaultItem> & { expectedUpdatedAt?: string }
+  ): Promise<VaultItem> {
     const data = await this.request<{ item: VaultItem }>(`/api/vault/items/${id}`, {
       method: "PATCH",
       body: JSON.stringify(patch),
@@ -118,8 +121,15 @@ export class VaultrApiClient {
   }
 
   /** Hard delete (permanently remove) a vault item. */
-  async hardDeleteItem(id: string): Promise<void> {
-    await this.request<{ success: boolean }>(`/api/vault/items/${id}?permanent=true`, {
+  async hardDeleteItem(
+    id: string,
+    options?: { expectedUpdatedAt?: string }
+  ): Promise<void> {
+    const params = new URLSearchParams({ permanent: "true" });
+    if (options?.expectedUpdatedAt) {
+      params.set("expectedUpdatedAt", options.expectedUpdatedAt);
+    }
+    await this.request<{ success: boolean }>(`/api/vault/items/${id}?${params.toString()}`, {
       method: "DELETE",
     });
   }

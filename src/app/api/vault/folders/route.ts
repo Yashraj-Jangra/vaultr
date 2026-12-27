@@ -227,6 +227,16 @@ export async function PATCH(req: NextRequest) {
     const fromLen = from.length + 1;
 
     const { updatedCount, uniqueCustom } = await db.transaction(async (tx) => {
+      // Lock user_profiles before vault_items to match the vault-wipe lock order
+      // and prevent concurrent folder/wipe deadlocks.
+      const unique = await mutateStoredCustomFolders(tx, user.id, (currentCustom) =>
+        currentCustom.map((f) => {
+          if (f === from) return to;
+          if (f.startsWith(fromPrefix)) return `${to}/${f.slice(fromPrefix.length)}`;
+          return f;
+        })
+      );
+
       const updated = await tx
         .update(vaultItems)
         .set({
@@ -247,14 +257,6 @@ export async function PATCH(req: NextRequest) {
           )
         )
         .returning({ id: vaultItems.id });
-
-      const unique = await mutateStoredCustomFolders(tx, user.id, (currentCustom) =>
-        currentCustom.map((f) => {
-          if (f === from) return to;
-          if (f.startsWith(fromPrefix)) return `${to}/${f.slice(fromPrefix.length)}`;
-          return f;
-        })
-      );
 
       return { updatedCount: updated.length, uniqueCustom: unique };
     });
@@ -300,6 +302,12 @@ export async function DELETE(req: NextRequest) {
     }
 
     const { updatedCount, uniqueCustom } = await db.transaction(async (tx) => {
+      // Lock user_profiles before vault_items to match the vault-wipe lock order
+      // and prevent concurrent folder/wipe deadlocks.
+      const unique = await mutateStoredCustomFolders(tx, user.id, (currentCustom) =>
+        currentCustom.filter((f) => f !== name && !f.startsWith(namePrefix))
+      );
+
       const updated = await tx
         .update(vaultItems)
         .set(updatePayload)
@@ -313,10 +321,6 @@ export async function DELETE(req: NextRequest) {
           )
         )
         .returning({ id: vaultItems.id });
-
-      const unique = await mutateStoredCustomFolders(tx, user.id, (currentCustom) =>
-        currentCustom.filter((f) => f !== name && !f.startsWith(namePrefix))
-      );
 
       return { updatedCount: updated.length, uniqueCustom: unique };
     });

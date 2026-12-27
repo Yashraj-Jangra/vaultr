@@ -1927,16 +1927,30 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
                   template: "login",
                 });
                 if (!isStillActive()) {
+                  const rawUpdatedAt = (updatedItem as { updatedAt?: string; updated_at?: string })?.updatedAt
+                    ?? (updatedItem as { updated_at?: string })?.updated_at;
+                  const committedUpdatedAt =
+                    rawUpdatedAt && !Number.isNaN(new Date(rawUpdatedAt).getTime())
+                      ? new Date(rawUpdatedAt).toISOString()
+                      : undefined;
                   let rollbackOk = false;
-                  try {
-                    await api.updateItem(previousSnapshot.id, {
-                      encryptedBlob: previousSnapshot.encryptedBlob,
-                      tags: previousSnapshot.tags,
-                      template: previousSnapshot.template,
-                    });
-                    rollbackOk = true;
-                  } catch (rollbackErr) {
-                    console.error("[VaultR Passkey] Failed to restore previous passkey after cancellation:", rollbackErr);
+                  if (committedUpdatedAt) {
+                    try {
+                      await api.updateItem(previousSnapshot.id, {
+                        encryptedBlob: previousSnapshot.encryptedBlob,
+                        tags: previousSnapshot.tags,
+                        template: previousSnapshot.template,
+                        expectedUpdatedAt: committedUpdatedAt,
+                      });
+                      rollbackOk = true;
+                    } catch (rollbackErr: any) {
+                      if (rollbackErr?.status === 409 || rollbackErr?.status === 404) {
+                        // A newer edit or delete superseded our cancelled save; preserve current server state.
+                        rollbackOk = true;
+                      } else {
+                        console.error("[VaultR Passkey] Failed to restore previous passkey after cancellation:", rollbackErr);
+                      }
+                    }
                   }
                   sendResponse({
                     error: rollbackOk
@@ -1968,12 +1982,27 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
                   encryptedBlob,
                 });
                 if (!isStillActive()) {
+                  const rawUpdatedAt = (newItem as { updatedAt?: string; updated_at?: string })?.updatedAt
+                    ?? (newItem as { updated_at?: string })?.updated_at;
+                  const committedUpdatedAt =
+                    rawUpdatedAt && !Number.isNaN(new Date(rawUpdatedAt).getTime())
+                      ? new Date(rawUpdatedAt).toISOString()
+                      : undefined;
                   let rollbackOk = false;
-                  try {
-                    await api.hardDeleteItem(newItem.id);
-                    rollbackOk = true;
-                  } catch (rollbackErr) {
-                    console.error("[VaultR Passkey] Failed to remove orphaned passkey after cancellation:", rollbackErr);
+                  if (committedUpdatedAt) {
+                    try {
+                      await api.hardDeleteItem(newItem.id, {
+                        expectedUpdatedAt: committedUpdatedAt,
+                      });
+                      rollbackOk = true;
+                    } catch (rollbackErr: any) {
+                      if (rollbackErr?.status === 409 || rollbackErr?.status === 404) {
+                        // Item was edited or removed after creation; preserve current server state.
+                        rollbackOk = true;
+                      } else {
+                        console.error("[VaultR Passkey] Failed to remove orphaned passkey after cancellation:", rollbackErr);
+                      }
+                    }
                   }
                   sendResponse({
                     error: rollbackOk

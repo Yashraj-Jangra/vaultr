@@ -22,6 +22,26 @@ export async function POST(req: NextRequest) {
     const pgPassword = decodeURIComponent(parsed.password || "");
     const pgDatabase = parsed.pathname.slice(1) || "vaultr_db";
     const sslMode = parsed.searchParams.get("sslmode");
+    const sslParam = parsed.searchParams.get("ssl")?.trim().toLowerCase();
+    const sslRootCert = parsed.searchParams.get("sslrootcert");
+    const sslCert = parsed.searchParams.get("sslcert");
+    const sslKey = parsed.searchParams.get("sslkey");
+
+    const mapSslParamToMode = (value?: string): string | undefined => {
+      if (!value) return undefined;
+      if (value === "true" || value === "1" || value === "require" || value === "no-verify") {
+        return "require";
+      }
+      if (value === "verify-full" || value === "verify-ca" || value === "prefer" || value === "allow") {
+        return value;
+      }
+      if (value === "false" || value === "0" || value === "disable") {
+        return "disable";
+      }
+      return undefined;
+    };
+
+    const resolvedSslMode = sslMode || mapSslParamToMode(sslParam);
 
     const backupsDir = path.join(process.cwd(), "backups");
     await fs.mkdir(backupsDir, { recursive: true });
@@ -40,7 +60,10 @@ export async function POST(req: NextRequest) {
           PGUSER: pgUser,
           PGPASSWORD: pgPassword,
           PGDATABASE: pgDatabase,
-          ...(sslMode ? { PGSSLMODE: sslMode } : {}),
+          ...(resolvedSslMode ? { PGSSLMODE: resolvedSslMode } : {}),
+          ...(sslRootCert ? { PGSSLROOTCERT: sslRootCert } : {}),
+          ...(sslCert ? { PGSSLCERT: sslCert } : {}),
+          ...(sslKey ? { PGSSLKEY: sslKey } : {}),
         };
         const pgDump = spawn("pg_dump", ["--no-owner", "--no-privileges"], {
           env: pgDumpEnv,
