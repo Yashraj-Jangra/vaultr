@@ -130,9 +130,9 @@ export async function POST(req: NextRequest) {
 
     const now = new Date();
 
-    // Execute standard bulk update
-    let updatePayload: Partial<typeof vaultItems.$inferInsert> = {
-      updatedAt: now,
+    // Execute standard bulk update with monotonic server-side updatedAt
+    const updatePayload: Partial<typeof vaultItems.$inferInsert> = {
+      updatedAt: sql<Date>`GREATEST(NOW(), COALESCE(${vaultItems.updatedAt}, to_timestamp(0)) + interval '1 millisecond')` as unknown as Date,
     };
 
     switch (action) {

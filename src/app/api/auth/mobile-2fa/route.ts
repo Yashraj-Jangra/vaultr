@@ -9,6 +9,8 @@ import { eq } from "drizzle-orm";
 import { toPublicUrl } from "@/lib/storage";
 import { verifyMobile2faToken } from "@/lib/mobile2faToken";
 import { VAULTR_KDF_ITERATIONS_V1 } from "@vaultr/core";
+import { session as sessionTable } from "@/db/schema";
+import { trackSession } from "@/lib/sessionMeta";
 
 const Mobile2faBodySchema = z.object({
   code: z.string().trim().min(1, "Verification code is required").max(32),
@@ -90,6 +92,19 @@ export async function POST(req: NextRequest) {
       kdfIterations: profile?.kdfIterations ?? VAULTR_KDF_ITERATIONS_V1,
       kdfSalt: profile?.kdfSalt ?? null,
     };
+
+    if (data.token) {
+      db.select({ id: sessionTable.id })
+        .from(sessionTable)
+        .where(eq(sessionTable.token, data.token))
+        .limit(1)
+        .then(([sess]) => {
+          if (sess?.id) {
+            void trackSession(sess.id, data.user.id, req);
+          }
+        })
+        .catch(() => {});
+    }
 
     const res = NextResponse.json({
       success: true,

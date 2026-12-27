@@ -593,6 +593,9 @@ class PasskeyAuthActivity : Activity() {
         val getCredentialResponse = GetCredentialResponse(publicKeyCredential)
         PendingIntentHandler.setGetCredentialResponse(resultIntent, getCredentialResponse)
 
+        if (AutofillCredentialStore.isImmediateLock()) {
+            AutofillCredentialStore.lockSession(applicationContext)
+        }
         setResult(Activity.RESULT_OK, resultIntent)
         finish()
     }
@@ -809,6 +812,9 @@ class PasskeyAuthActivity : Activity() {
         AutofillCredentialStore.addOrUpdatePasskey(newPasskeyItem, applicationContext)
         Log.d(TAG, "Successfully created and saved new passkey for $username on $rpId")
 
+        if (AutofillCredentialStore.isImmediateLock()) {
+            AutofillCredentialStore.lockSession(applicationContext)
+        }
         setResult(Activity.RESULT_OK, resultIntent)
         finish()
     }
@@ -866,6 +872,9 @@ class PasskeyAuthActivity : Activity() {
         val getCredentialResponse = GetCredentialResponse(passwordCredential)
         PendingIntentHandler.setGetCredentialResponse(resultIntent, getCredentialResponse)
 
+        if (AutofillCredentialStore.isImmediateLock()) {
+            AutofillCredentialStore.lockSession(applicationContext)
+        }
         Log.d(TAG, "Successfully returned password credential for $username")
         setResult(Activity.RESULT_OK, resultIntent)
         finish()
@@ -875,6 +884,9 @@ class PasskeyAuthActivity : Activity() {
         val resultIntent = Intent()
         val createResponse = CreatePasswordResponse()
         PendingIntentHandler.setCreateCredentialResponse(resultIntent, createResponse)
+        if (AutofillCredentialStore.isImmediateLock()) {
+            AutofillCredentialStore.lockSession(applicationContext)
+        }
         Log.d(TAG, "Successfully handled password create")
         setResult(Activity.RESULT_OK, resultIntent)
         finish()
@@ -886,6 +898,9 @@ class PasskeyAuthActivity : Activity() {
             resultIntent,
             GetCredentialUnknownException(message)
         )
+        if (AutofillCredentialStore.isImmediateLock()) {
+            AutofillCredentialStore.lockSession(applicationContext)
+        }
         setResult(Activity.RESULT_CANCELED, resultIntent)
         finish()
     }
@@ -896,6 +911,9 @@ class PasskeyAuthActivity : Activity() {
             resultIntent,
             CreateCredentialUnknownException(message)
         )
+        if (AutofillCredentialStore.isImmediateLock()) {
+            AutofillCredentialStore.lockSession(applicationContext)
+        }
         setResult(Activity.RESULT_CANCELED, resultIntent)
         finish()
     }

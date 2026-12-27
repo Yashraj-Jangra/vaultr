@@ -591,7 +591,9 @@ interface PendingPasskeyRequest {
   clientReqId?: string;
   tabId?: number;
   frameId?: number;
+  documentId?: string;
   popupWindowId?: number;
+  cancelled?: boolean;
   mode: "create" | "get";
   verifiedOrigin: string;
   verifiedRpId: string;
@@ -610,6 +612,9 @@ const PASSKEY_APPROVAL_TIMEOUT_MS = 120_000;
 function resolvePendingPasskey(requestId: string, result: Record<string, any>): void {
   const pending = pendingPasskeyRequests.get(requestId);
   if (!pending) return;
+  if (!result?.handled) {
+    pending.cancelled = true;
+  }
   pendingPasskeyRequests.delete(requestId);
   clearTimeout(pending.timeoutTimer);
   if (pending.popupWindowId !== undefined) {
@@ -726,6 +731,254 @@ chrome.tabs?.onRemoved?.addListener((tabId) => {
       });
     }
   }
+});
+
+interface PasskeyRequestLifecycle {
+  isDisconnected: () => boolean;
+  bind: (requestId: string) => void;
+  unbind: () => void;
+}
+
+async function handlePasskeyRequest(
+  mode: "create" | "get",
+  message: any,
+  sender: chrome.runtime.MessageSender,
+  lifecycle?: PasskeyRequestLifecycle
+): Promise<Record<string, any>> {
+  const trusted = resolveTrustedWebAuthnOrigin(sender);
+  if (!trusted) {
+    return { handled: false, fallbackToBrowser: true };
+  }
+  const requestedRpId = mode === "create" ? message.payload?.rp?.id : message.payload?.rpId;
+  const verifiedRpId = validateWebAuthnRpId(requestedRpId, trusted.hostname);
+  if (!verifiedRpId) {
+    return {
+      handled: false,
+      error: "SecurityError: The operation is insecure for the requested RP ID.",
+    };
+  }
+
+  const { vaultr_passkeys_enabled } = await chrome.storage.local.get("vaultr_passkeys_enabled");
+  if (lifecycle?.isDisconnected()) {
+    return { handled: false, cancelled: true, error: "Origin document unloaded." };
+  }
+  if (vaultr_passkeys_enabled === false) {
+    return { handled: false, fallbackToBrowser: true };
+  }
+
+  await tryRestoreSession();
+  if (lifecycle?.isDisconnected()) {
+    return { handled: false, cancelled: true, error: "Origin document unloaded." };
+  }
+  if (!state.isUnlocked || !state.cryptoKey || !state.userId) {
+    return { handled: false, fallbackToBrowser: true, locked: true };
+  }
+
+  const payload = message.payload || {};
+  if (!payload.challenge || typeof payload.challenge !== "string") {
+    return {
+      handled: false,
+      error: mode === "create" ? "Invalid passkey creation challenge." : "Invalid passkey assertion challenge.",
+    };
+  }
+
+  const allowCredentials = mode === "get" && Array.isArray(payload.allowCredentials) ? payload.allowCredentials : [];
+  const candidates: PasskeyApprovalCandidate[] = [];
+
+  if (mode === "get") {
+    const capturedUserId = state.userId;
+    const key = state.cryptoKey;
+    if (lifecycle?.isDisconnected()) {
+      return { handled: false, cancelled: true, error: "Origin document unloaded." };
+    }
+    if (!state.isUnlocked || state.userId !== capturedUserId) {
+      return { handled: false, fallbackToBrowser: true, locked: true };
+    }
+
+    for (const item of state.items) {
+      if (lifecycle?.isDisconnected()) {
+        return { handled: false, cancelled: true, error: "Origin document unloaded." };
+      }
+      if (!state.isUnlocked || state.userId !== capturedUserId) {
+        return { handled: false, fallbackToBrowser: true, locked: true };
+      }
+      if (item.deletedAt) continue;
+      if ((item.template || "login") !== "login") continue;
+
+      let p = state.decryptedItemsCache[item.id];
+      if (!p) {
+        try {
+          const raw = await decrypt(key, item.encryptedBlob);
+          if (lifecycle?.isDisconnected()) {
+            return { handled: false, cancelled: true, error: "Origin document unloaded." };
+          }
+          if (!state.isUnlocked || state.userId !== capturedUserId) {
+            return { handled: false, fallbackToBrowser: true, locked: true };
+          }
+          p = JSON.parse(raw);
+          state.decryptedItemsCache[item.id] = p;
+        } catch {
+          continue;
+        }
+      }
+
+      if (!p.passkeyPrivateKey || !p.passkeyCredentialId) continue;
+      if (!isCredentialRpMatch(p.passkeyRpId, item.domain, verifiedRpId)) continue;
+
+      if (allowCredentials.length > 0) {
+        const allowed = allowCredentials.some(
+          (c: any) => normalizeCredentialId(c?.id) === normalizeCredentialId(p.passkeyCredentialId)
+        );
+        if (!allowed) continue;
+      }
+
+      candidates.push({
+        id: item.id,
+        name: item.name,
+        username: p.username || "",
+        credentialId: p.passkeyCredentialId,
+      });
+    }
+
+    if (candidates.length === 0) {
+      return { handled: false, fallbackToBrowser: true, rpId: verifiedRpId };
+    }
+  }
+
+  if (lifecycle?.isDisconnected()) {
+    return { handled: false, cancelled: true, error: "Origin document unloaded." };
+  }
+
+  const requestId = crypto.randomUUID();
+  return new Promise<Record<string, any>>((resolve) => {
+    const finishAndUnbind = (res: Record<string, any>) => {
+      lifecycle?.unbind();
+      resolve(res);
+    };
+
+    const timeoutTimer = setTimeout(() => {
+      resolvePendingPasskey(requestId, {
+        handled: false,
+        cancelled: true,
+        error: mode === "create" ? "Passkey creation timed out." : "Passkey sign-in timed out.",
+      });
+    }, PASSKEY_APPROVAL_TIMEOUT_MS);
+
+    const requestRecord: PendingPasskeyRequest = {
+      requestId,
+      clientReqId: message.reqId,
+      tabId: sender.tab?.id,
+      frameId: sender.frameId,
+      documentId: sender.documentId,
+      mode,
+      verifiedOrigin: trusted.origin,
+      verifiedRpId,
+      challenge: payload.challenge,
+      ...(mode === "create"
+        ? {
+            rpName: typeof payload.rp?.name === "string" ? payload.rp.name.slice(0, 200) : verifiedRpId,
+            user: {
+              id: typeof payload.user?.id === "string" ? payload.user.id : "",
+              name: typeof payload.user?.name === "string" ? payload.user.name.slice(0, 200) : "",
+              displayName: typeof payload.user?.displayName === "string" ? payload.user.displayName.slice(0, 200) : "",
+            },
+          }
+        : {}),
+      candidates,
+      allowCredentials,
+      timeoutTimer,
+      finish: finishAndUnbind,
+    };
+
+    pendingPasskeyRequests.set(requestId, requestRecord);
+    lifecycle?.bind(requestId);
+
+    if (lifecycle?.isDisconnected()) {
+      resolvePendingPasskey(requestId, {
+        handled: false,
+        cancelled: true,
+        error: "Origin document unloaded.",
+      });
+      return;
+    }
+
+    chrome.windows
+      .create({
+        url: chrome.runtime.getURL(`popup.html?mode=passkey&requestId=${encodeURIComponent(requestId)}`),
+        type: "popup",
+        width: 390,
+        height: mode === "get" && candidates.length > 1 ? 520 : mode === "get" ? 450 : 460,
+        focused: true,
+      })
+      .then((win) => {
+        const req = pendingPasskeyRequests.get(requestId);
+        if (!req || req.cancelled || lifecycle?.isDisconnected()) {
+          if (win?.id) chrome.windows.remove(win.id).catch(() => {});
+          if (req) {
+            resolvePendingPasskey(requestId, {
+              handled: false,
+              cancelled: true,
+              error: "Origin document unloaded.",
+            });
+          }
+          return;
+        }
+        if (win?.id) {
+          req.popupWindowId = win.id;
+        } else {
+          resolvePendingPasskey(requestId, {
+            handled: false,
+            fallbackToBrowser: true,
+          });
+        }
+      })
+      .catch(() => {
+        resolvePendingPasskey(requestId, {
+          handled: false,
+          fallbackToBrowser: true,
+        });
+      });
+  });
+}
+
+chrome.runtime.onConnect?.addListener((port) => {
+  if (port.name !== "vaultr_passkey") return;
+  let disconnected = false;
+  let boundRequestId: string | null = null;
+
+  port.onDisconnect.addListener(() => {
+    disconnected = true;
+    if (boundRequestId) {
+      const id = boundRequestId;
+      boundRequestId = null;
+      resolvePendingPasskey(id, {
+        handled: false,
+        cancelled: true,
+        error: "Origin document unloaded.",
+      });
+    }
+  });
+
+  port.onMessage.addListener(async (message) => {
+    if (message?.type !== "REQUEST_PASSKEY_CREATE" && message?.type !== "REQUEST_PASSKEY_GET") {
+      return;
+    }
+    const mode = message.type === "REQUEST_PASSKEY_CREATE" ? "create" : "get";
+    const result = await handlePasskeyRequest(mode, message, port.sender || {}, {
+      isDisconnected: () => disconnected,
+      bind: (requestId) => {
+        boundRequestId = requestId;
+      },
+      unbind: () => {
+        boundRequestId = null;
+      },
+    });
+    if (!disconnected) {
+      try {
+        port.postMessage(result);
+      } catch {}
+    }
+  });
 });
 
 // ─── Message Handler ──────────────────────────────────────────────────────────
@@ -1516,7 +1769,11 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             break;
           }
           for (const [requestId, req] of pendingPasskeyRequests.entries()) {
-            if (req.clientReqId === clientReqId && req.tabId === sender.tab?.id) {
+            const sameTab = req.tabId === sender.tab?.id;
+            const sameFrame =
+              req.frameId === undefined || sender.frameId === undefined || req.frameId === sender.frameId;
+            const sameDoc = !req.documentId || !sender.documentId || req.documentId === sender.documentId;
+            if (req.clientReqId === clientReqId && sameTab && sameFrame && sameDoc) {
               resolvePendingPasskey(requestId, {
                 handled: false,
                 cancelled: true,
@@ -1529,243 +1786,20 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         }
 
         case "REQUEST_PASSKEY_CREATE": {
-          const trusted = resolveTrustedWebAuthnOrigin(sender);
-          if (!trusted) {
-            sendResponse({ handled: false, fallbackToBrowser: true });
-            break;
-          }
-          const verifiedRpId = validateWebAuthnRpId(message.payload?.rp?.id, trusted.hostname);
-          if (!verifiedRpId) {
-            sendResponse({
-              handled: false,
-              error: "SecurityError: The operation is insecure for the requested RP ID.",
-            });
-            break;
-          }
-
-          const { vaultr_passkeys_enabled } = await chrome.storage.local.get("vaultr_passkeys_enabled");
-          if (vaultr_passkeys_enabled === false) {
-            sendResponse({ handled: false, fallbackToBrowser: true });
-            break;
-          }
-
-          await tryRestoreSession();
-          if (!state.isUnlocked || !state.cryptoKey || !state.userId) {
-            sendResponse({ handled: false, fallbackToBrowser: true, locked: true });
-            break;
-          }
-
-          const payload = message.payload || {};
-          if (!payload.challenge || typeof payload.challenge !== "string") {
-            sendResponse({ handled: false, error: "Invalid passkey creation challenge." });
-            break;
-          }
-
-          const requestId = crypto.randomUUID();
-          const result = await new Promise<Record<string, any>>((resolve) => {
-            const timeoutTimer = setTimeout(() => {
-              resolvePendingPasskey(requestId, {
-                handled: false,
-                cancelled: true,
-                error: "Passkey creation timed out.",
-              });
-            }, PASSKEY_APPROVAL_TIMEOUT_MS);
-
-            pendingPasskeyRequests.set(requestId, {
-              requestId,
-              clientReqId: message.reqId,
-              tabId: sender.tab?.id,
-              frameId: sender.frameId,
-              mode: "create",
-              verifiedOrigin: trusted.origin,
-              verifiedRpId,
-              challenge: payload.challenge,
-              rpName: typeof payload.rp?.name === "string" ? payload.rp.name.slice(0, 200) : verifiedRpId,
-              user: {
-                id: typeof payload.user?.id === "string" ? payload.user.id : "",
-                name: typeof payload.user?.name === "string" ? payload.user.name.slice(0, 200) : "",
-                displayName: typeof payload.user?.displayName === "string" ? payload.user.displayName.slice(0, 200) : "",
-              },
-              candidates: [],
-              allowCredentials: [],
-              timeoutTimer,
-              finish: resolve,
-            });
-
-            chrome.windows
-              .create({
-                url: chrome.runtime.getURL(`popup.html?mode=passkey&requestId=${encodeURIComponent(requestId)}`),
-                type: "popup",
-                width: 390,
-                height: 460,
-                focused: true,
-              })
-              .then((win) => {
-                const req = pendingPasskeyRequests.get(requestId);
-                if (!req) {
-                  if (win?.id) chrome.windows.remove(win.id).catch(() => { });
-                  return;
-                }
-                if (win?.id) {
-                  req.popupWindowId = win.id;
-                } else {
-                  resolvePendingPasskey(requestId, {
-                    handled: false,
-                    fallbackToBrowser: true,
-                  });
-                }
-              })
-              .catch(() => {
-                resolvePendingPasskey(requestId, {
-                  handled: false,
-                  fallbackToBrowser: true,
-                });
-              });
-          });
-
+          const result = await handlePasskeyRequest("create", message, sender);
           sendResponse(result);
           break;
         }
 
         case "REQUEST_PASSKEY_GET": {
-          const trusted = resolveTrustedWebAuthnOrigin(sender);
-          if (!trusted) {
-            sendResponse({ handled: false, fallbackToBrowser: true });
-            break;
-          }
-          const verifiedRpId = validateWebAuthnRpId(message.payload?.rpId, trusted.hostname);
-          if (!verifiedRpId) {
-            sendResponse({
-              handled: false,
-              error: "SecurityError: The operation is insecure for the requested RP ID.",
-            });
-            break;
-          }
-
-          const { vaultr_passkeys_enabled } = await chrome.storage.local.get("vaultr_passkeys_enabled");
-          if (vaultr_passkeys_enabled === false) {
-            sendResponse({ handled: false, fallbackToBrowser: true });
-            break;
-          }
-
-          await tryRestoreSession();
-          if (!state.isUnlocked || !state.cryptoKey || !state.userId) {
-            sendResponse({ handled: false, fallbackToBrowser: true, locked: true });
-            break;
-          }
-
-          const payload = message.payload || {};
-          if (!payload.challenge || typeof payload.challenge !== "string") {
-            sendResponse({ handled: false, error: "Invalid passkey assertion challenge." });
-            break;
-          }
-
-          const allowCredentials = Array.isArray(payload.allowCredentials) ? payload.allowCredentials : [];
-          const key = state.cryptoKey;
-          const candidates: PasskeyApprovalCandidate[] = [];
-
-          for (const item of state.items) {
-            if (item.deletedAt) continue;
-            const tmpl = item.template || "login";
-            if (tmpl !== "login") continue;
-
-            let p = state.decryptedItemsCache[item.id];
-            if (!p) {
-              try {
-                const raw = await decrypt(key, item.encryptedBlob);
-                p = JSON.parse(raw);
-                state.decryptedItemsCache[item.id] = p;
-              } catch {
-                continue;
-              }
-            }
-
-            if (!p.passkeyPrivateKey || !p.passkeyCredentialId) continue;
-            if (!isCredentialRpMatch(p.passkeyRpId, item.domain, verifiedRpId)) continue;
-
-            if (allowCredentials.length > 0) {
-              const allowed = allowCredentials.some(
-                (c: any) => normalizeCredentialId(c?.id) === normalizeCredentialId(p.passkeyCredentialId)
-              );
-              if (!allowed) continue;
-            }
-
-            candidates.push({
-              id: item.id,
-              name: item.name,
-              username: p.username || "",
-              credentialId: p.passkeyCredentialId,
-            });
-          }
-
-          if (candidates.length === 0) {
-            sendResponse({ handled: false, fallbackToBrowser: true, rpId: verifiedRpId });
-            break;
-          }
-
-          const requestId = crypto.randomUUID();
-          const result = await new Promise<Record<string, any>>((resolve) => {
-            const timeoutTimer = setTimeout(() => {
-              resolvePendingPasskey(requestId, {
-                handled: false,
-                cancelled: true,
-                error: "Passkey sign-in timed out.",
-              });
-            }, PASSKEY_APPROVAL_TIMEOUT_MS);
-
-            pendingPasskeyRequests.set(requestId, {
-              requestId,
-              clientReqId: message.reqId,
-              tabId: sender.tab?.id,
-              frameId: sender.frameId,
-              mode: "get",
-              verifiedOrigin: trusted.origin,
-              verifiedRpId,
-              challenge: payload.challenge,
-              candidates,
-              allowCredentials,
-              timeoutTimer,
-              finish: resolve,
-            });
-
-            chrome.windows
-              .create({
-                url: chrome.runtime.getURL(`popup.html?mode=passkey&requestId=${encodeURIComponent(requestId)}`),
-                type: "popup",
-                width: 390,
-                height: candidates.length > 1 ? 520 : 450,
-                focused: true,
-              })
-              .then((win) => {
-                const req = pendingPasskeyRequests.get(requestId);
-                if (!req) {
-                  if (win?.id) chrome.windows.remove(win.id).catch(() => { });
-                  return;
-                }
-                if (win?.id) {
-                  req.popupWindowId = win.id;
-                } else {
-                  resolvePendingPasskey(requestId, {
-                    handled: false,
-                    fallbackToBrowser: true,
-                  });
-                }
-              })
-              .catch(() => {
-                resolvePendingPasskey(requestId, {
-                  handled: false,
-                  fallbackToBrowser: true,
-                });
-              });
-          });
-
+          const result = await handlePasskeyRequest("get", message, sender);
           sendResponse(result);
           break;
         }
 
         case "GET_PASSKEY_APPROVAL": {
           const req = pendingPasskeyRequests.get(message.requestId);
-          if (!req) {
+          if (!req || req.cancelled) {
             sendResponse({ error: "Passkey request has expired or was cancelled." });
             break;
           }
@@ -1784,7 +1818,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
         case "RESOLVE_PASSKEY_APPROVAL": {
           const req = pendingPasskeyRequests.get(message.requestId);
-          if (!req) {
+          if (!req || req.cancelled) {
             sendResponse({ error: "Passkey request has expired or was cancelled." });
             break;
           }
@@ -1809,6 +1843,10 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           }
 
           await tryRestoreSession();
+          if (req.cancelled || pendingPasskeyRequests.get(req.requestId) !== req) {
+            sendResponse({ error: "Passkey request has expired or was cancelled." });
+            break;
+          }
           if (!state.isUnlocked || !state.cryptoKey || !state.userId) {
             resolvePendingPasskey(req.requestId, {
               handled: false,
@@ -1817,6 +1855,15 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             sendResponse({ error: "Vault is locked." });
             break;
           }
+
+          const capturedUserId = state.userId;
+          const capturedCryptoKey = state.cryptoKey;
+          const isStillActive = () =>
+            !req.cancelled &&
+            pendingPasskeyRequests.get(req.requestId) === req &&
+            state.isUnlocked &&
+            state.userId === capturedUserId &&
+            state.cryptoKey === capturedCryptoKey;
 
           if (req.mode === "create") {
             try {
@@ -1829,13 +1876,26 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
                 challenge: req.challenge,
                 origin: req.verifiedOrigin,
               });
+              if (!isStillActive()) {
+                sendResponse({ error: "Passkey request was cancelled or expired." });
+                break;
+              }
 
-              const key = state.cryptoKey;
+              const key = capturedCryptoKey;
               const api = await getApiClient();
+              if (!isStillActive()) {
+                sendResponse({ error: "Passkey request was cancelled or expired." });
+                break;
+              }
+
               const targetUser = (req.user?.name || req.user?.displayName || "").toLowerCase().trim();
               let existingItem: VaultItem | undefined;
+              let existingPayload: DecryptedLoginPayload | undefined;
 
               for (const item of state.items) {
+                if (!isStillActive()) {
+                  break;
+                }
                 if (item.deletedAt) continue;
                 if ((item.template || "login") !== "login") continue;
 
@@ -1843,6 +1903,9 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
                 if (!p) {
                   try {
                     const raw = await decrypt(key, item.encryptedBlob);
+                    if (!isStillActive()) {
+                      break;
+                    }
                     p = JSON.parse(raw);
                     state.decryptedItemsCache[item.id] = p;
                   } catch {
@@ -1857,8 +1920,14 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
                 const itemUser = (p?.username || "").toLowerCase().trim();
                 if ((targetUser && itemUser === targetUser) || (!targetUser && !itemUser)) {
                   existingItem = item;
+                  existingPayload = p;
                   break;
                 }
+              }
+
+              if (!isStillActive()) {
+                sendResponse({ error: "Passkey request was cancelled or expired." });
+                break;
               }
 
               const passkeyFields = {
@@ -1875,18 +1944,109 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
               };
 
               if (existingItem) {
-                const existingPayload = state.decryptedItemsCache[existingItem.id] || {};
+                const previousSnapshot = {
+                  id: existingItem.id,
+                  encryptedBlob: existingItem.encryptedBlob,
+                  tags: [...(existingItem.tags || [])],
+                  template: (existingItem.template || "login") as VaultItem["template"],
+                };
                 const updatedPayload: DecryptedLoginPayload = {
-                  ...existingPayload,
+                  ...(existingPayload || {}),
                   ...passkeyFields,
                 };
                 const tags = Array.from(new Set([...(existingItem.tags || []), "passkey"]));
                 const encryptedBlob = await encrypt(key, JSON.stringify(updatedPayload));
-                const updatedItem = await api.updateItem(existingItem.id, {
-                  encryptedBlob,
-                  tags,
-                  template: "login",
-                });
+                if (!isStillActive()) {
+                  sendResponse({ error: "Passkey request was cancelled or expired." });
+                  break;
+                }
+                const { item: updatedItem, supportsConditionalWrite } = await api.updateItemWithMeta(
+                  existingItem.id,
+                  {
+                    encryptedBlob,
+                    tags,
+                    template: "login",
+                  }
+                );
+                if (!isStillActive()) {
+                  const getItemUpdatedAtIso = (item: VaultItem | undefined): string | undefined => {
+                    const raw =
+                      (item as { updatedAt?: string; updated_at?: string } | undefined)?.updatedAt ??
+                      (item as { updated_at?: string } | undefined)?.updated_at;
+                    return raw && !Number.isNaN(new Date(raw).getTime())
+                      ? new Date(raw).toISOString()
+                      : undefined;
+                  };
+                  const getItemBlob = (item: VaultItem | undefined): string | undefined =>
+                    (item as { encryptedBlob?: string; encrypted_blob?: string } | undefined)?.encryptedBlob ??
+                    (item as { encrypted_blob?: string } | undefined)?.encrypted_blob;
+
+                  const committedUpdatedAt = getItemUpdatedAtIso(updatedItem);
+                  let rollbackOk = false;
+                  if (supportsConditionalWrite && committedUpdatedAt) {
+                    const previousHadPasskeyTag = previousSnapshot.tags.includes("passkey");
+                    const reconcileRestore = async (
+                      targetUpdatedAt: string,
+                      mergeTagsFrom?: string[],
+                      templateOverride?: VaultItem["template"]
+                    ): Promise<"restored" | "conflict" | "failed"> => {
+                      try {
+                        const restoredTags = mergeTagsFrom
+                          ? previousHadPasskeyTag
+                            ? Array.from(new Set([...mergeTagsFrom, "passkey"]))
+                            : mergeTagsFrom.filter((t) => t !== "passkey")
+                          : previousSnapshot.tags;
+                        await api.updateItem(previousSnapshot.id, {
+                          encryptedBlob: previousSnapshot.encryptedBlob,
+                          tags: restoredTags,
+                          template: templateOverride || previousSnapshot.template,
+                          expectedUpdatedAt: targetUpdatedAt,
+                        });
+                        return "restored";
+                      } catch (rollbackErr: any) {
+                        if (rollbackErr?.status === 404) return "restored";
+                        if (rollbackErr?.status === 409) return "conflict";
+                        console.error("[VaultR Passkey] Failed to restore previous passkey after cancellation:", rollbackErr);
+                        return "failed";
+                      }
+                    };
+
+                    const firstAttempt = await reconcileRestore(committedUpdatedAt);
+                    if (firstAttempt === "restored") {
+                      rollbackOk = true;
+                    } else if (firstAttempt === "conflict") {
+                      try {
+                        const currentItems = await api.getItems();
+                        const currentItem = currentItems.find((i) => i.id === previousSnapshot.id);
+                        const currentUpdatedAt = getItemUpdatedAtIso(currentItem);
+                        if (!currentItem) {
+                          rollbackOk = true;
+                        } else if (getItemBlob(currentItem) !== encryptedBlob) {
+                          // Another writer replaced the encrypted payload; preserve the newer edit.
+                          rollbackOk = true;
+                        } else if (currentUpdatedAt) {
+                          // Metadata-only update bumped updatedAt; retry restoring our snapshot while preserving metadata.
+                          const secondAttempt = await reconcileRestore(
+                            currentUpdatedAt,
+                            currentItem.tags || [],
+                            currentItem.template
+                          );
+                          rollbackOk = secondAttempt === "restored";
+                        }
+                      } catch (reconcileErr) {
+                        console.error("[VaultR Passkey] Failed to reconcile cancelled passkey restore:", reconcileErr);
+                      }
+                    }
+                  }
+                  sendResponse({
+                    error: rollbackOk
+                      ? "Passkey request was cancelled or expired."
+                      : !supportsConditionalWrite
+                      ? "Passkey request was cancelled; automatic rollback is unavailable on this server version."
+                      : "Passkey request was cancelled; previous passkey could not be restored automatically.",
+                  });
+                  break;
+                }
                 const idx = state.items.findIndex((i) => i.id === existingItem.id);
                 if (idx !== -1) state.items[idx] = updatedItem;
                 state.decryptedItemsCache[existingItem.id] = updatedPayload;
@@ -1898,13 +2058,55 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
                   ...passkeyFields,
                 };
                 const encryptedBlob = await encrypt(key, JSON.stringify(newPayload));
-                const newItem = await api.createItem({
+                if (!isStillActive()) {
+                  sendResponse({ error: "Passkey request was cancelled or expired." });
+                  break;
+                }
+                const { item: newItem, supportsConditionalWrite } = await api.createItemWithMeta({
                   name: req.rpName || req.verifiedRpId,
                   domain: req.verifiedRpId,
                   template: "login",
                   tags: ["passkey"],
                   encryptedBlob,
                 });
+                if (!isStillActive()) {
+                  const getItemUpdatedAtIso = (item: VaultItem | undefined): string | undefined => {
+                    const raw =
+                      (item as { updatedAt?: string; updated_at?: string } | undefined)?.updatedAt ??
+                      (item as { updated_at?: string } | undefined)?.updated_at;
+                    return raw && !Number.isNaN(new Date(raw).getTime())
+                      ? new Date(raw).toISOString()
+                      : undefined;
+                  };
+
+                  const committedUpdatedAt = getItemUpdatedAtIso(newItem);
+                  let rollbackOk = false;
+                  if (supportsConditionalWrite && committedUpdatedAt) {
+                    try {
+                      await api.hardDeleteItem(newItem.id, {
+                        expectedUpdatedAt: committedUpdatedAt,
+                      });
+                      rollbackOk = true;
+                    } catch (rollbackErr: any) {
+                      if (rollbackErr?.status === 404 || rollbackErr?.status === 409) {
+                        // Either the item was already removed (404), or the owner modified,
+                        // moved, trashed, or attached a file to it after creation (409).
+                        // Preserve the owner's intervening lifecycle decision.
+                        rollbackOk = true;
+                      } else {
+                        console.error("[VaultR Passkey] Failed to remove orphaned passkey after cancellation:", rollbackErr);
+                      }
+                    }
+                  }
+                  sendResponse({
+                    error: rollbackOk
+                      ? "Passkey request was cancelled or expired."
+                      : !supportsConditionalWrite
+                      ? "Passkey request was cancelled; automatic rollback is unavailable on this server version."
+                      : "Passkey request was cancelled; created passkey could not be removed automatically.",
+                  });
+                  break;
+                }
                 state.items.unshift(newItem);
                 state.decryptedItemsCache[newItem.id] = newPayload;
               }
@@ -1949,10 +2151,14 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
               throw new Error("Selected passkey is no longer available.");
             }
 
-            const key = state.cryptoKey;
+            const key = capturedCryptoKey;
             let matchedPayload: DecryptedLoginPayload | undefined = state.decryptedItemsCache[matchedItem.id];
             if (!matchedPayload) {
               const raw = await decrypt(key, matchedItem.encryptedBlob);
+              if (!isStillActive()) {
+                sendResponse({ error: "Passkey request was cancelled or expired." });
+                break;
+              }
               matchedPayload = JSON.parse(raw);
               if (matchedPayload) state.decryptedItemsCache[matchedItem.id] = matchedPayload;
             }
@@ -1987,13 +2193,25 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
               origin: req.verifiedOrigin,
               signCount: 0,
             });
+            if (!isStillActive()) {
+              sendResponse({ error: "Passkey request was cancelled or expired." });
+              break;
+            }
 
-            matchedPayload.passkeyLastUsedAt = new Date().toISOString();
-            state.decryptedItemsCache[matchedItem.id] = matchedPayload;
-
-            const encryptedBlob = await encrypt(key, JSON.stringify(matchedPayload));
+            const updatedPayload: DecryptedLoginPayload = {
+              ...matchedPayload,
+              passkeyLastUsedAt: new Date().toISOString(),
+            };
+            const encryptedBlob = await encrypt(key, JSON.stringify(updatedPayload));
+            if (!isStillActive()) {
+              sendResponse({ error: "Passkey request was cancelled or expired." });
+              break;
+            }
+            state.decryptedItemsCache[matchedItem.id] = updatedPayload;
             const api = await getApiClient();
-            api.updateItem(matchedItem.id, { encryptedBlob }).catch(() => { });
+            if (isStillActive()) {
+              api.updateItem(matchedItem.id, { encryptedBlob }).catch(() => {});
+            }
 
             resolvePendingPasskey(req.requestId, {
               handled: true,

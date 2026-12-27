@@ -28,7 +28,11 @@ export class VaultrApiClient {
     this.fetchImpl = typeof fn === "function" ? fn.bind(globalThis) : fn;
   }
 
-  private async request<T>(path: string, init: RequestInit = {}): Promise<T> {
+  private async request<T>(
+    path: string,
+    init: RequestInit = {},
+    onResponse?: (res: Response) => void
+  ): Promise<T> {
     const headers = new Headers(init.headers || {});
     if (!headers.has("Content-Type") && init.body) {
       headers.set("Content-Type", "application/json");
@@ -75,6 +79,7 @@ export class VaultrApiClient {
       throw err;
     }
 
+    onResponse?.(res);
     return res.json() as Promise<T>;
   }
 
@@ -99,15 +104,61 @@ export class VaultrApiClient {
     };
   }
 
-  /** Update an existing vault item by ID. */
-  async updateItem(id: string, patch: Partial<VaultItem>): Promise<VaultItem> {
-    const data = await this.request<{ item: VaultItem }>(`/api/vault/items/${id}`, {
-      method: "PATCH",
-      body: JSON.stringify(patch),
-    });
+  /** Create a new vault item, returning server capability metadata alongside the item. */
+  async createItemWithMeta(
+    payload: NewVaultItemPayload
+  ): Promise<{ item: VaultItem; supportsConditionalWrite: boolean }> {
+    let supportsConditionalWrite = false;
+    const data = await this.request<{ item: VaultItem }>(
+      "/api/vault/items",
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      },
+      (res) => {
+        supportsConditionalWrite = res.headers.get("x-vaultr-conditional-write") === "1";
+      }
+    );
     return {
-      ...data.item,
-      isPasskey: Boolean((data.item as any).isPasskey || data.item.tags?.includes("passkey")),
+      item: {
+        ...data.item,
+        isPasskey: Boolean((data.item as any).isPasskey || data.item.tags?.includes("passkey")),
+      },
+      supportsConditionalWrite,
+    };
+  }
+
+  /** Update an existing vault item by ID. */
+  async updateItem(
+    id: string,
+    patch: Partial<VaultItem> & { expectedUpdatedAt?: string }
+  ): Promise<VaultItem> {
+    const { item } = await this.updateItemWithMeta(id, patch);
+    return item;
+  }
+
+  /** Update an existing vault item, returning server capability metadata alongside the item. */
+  async updateItemWithMeta(
+    id: string,
+    patch: Partial<VaultItem> & { expectedUpdatedAt?: string }
+  ): Promise<{ item: VaultItem; supportsConditionalWrite: boolean }> {
+    let supportsConditionalWrite = false;
+    const data = await this.request<{ item: VaultItem }>(
+      `/api/vault/items/${id}`,
+      {
+        method: "PATCH",
+        body: JSON.stringify(patch),
+      },
+      (res) => {
+        supportsConditionalWrite = res.headers.get("x-vaultr-conditional-write") === "1";
+      }
+    );
+    return {
+      item: {
+        ...data.item,
+        isPasskey: Boolean((data.item as any).isPasskey || data.item.tags?.includes("passkey")),
+      },
+      supportsConditionalWrite,
     };
   }
 
@@ -119,8 +170,18 @@ export class VaultrApiClient {
   }
 
   /** Hard delete (permanently remove) a vault item. */
-  async hardDeleteItem(id: string): Promise<void> {
-    await this.request<{ success: boolean }>(`/api/vault/items/${id}?permanent=true`, {
+  async hardDeleteItem(
+    id: string,
+    options?: { expectedUpdatedAt?: string }
+  ): Promise<void> {
+    const params = new URLSearchParams({ permanent: "true" });
+    if (options && options.expectedUpdatedAt !== undefined) {
+      if (typeof options.expectedUpdatedAt !== "string" || !options.expectedUpdatedAt.trim()) {
+        throw new Error("expectedUpdatedAt must be a non-empty ISO timestamp.");
+      }
+      params.set("expectedUpdatedAt", options.expectedUpdatedAt.trim());
+    }
+    await this.request<{ success: boolean }>(`/api/vault/items/${id}?${params.toString()}`, {
       method: "DELETE",
     });
   }
@@ -254,22 +315,57 @@ export class VaultrApiClient {
     stagedAttachmentTokens?: string[];
     kdfIterations?: number;
     kdfSalt?: string | null;
-  }): Promise<{ success: boolean; count: number; attachmentsUpdated?: number }> {
+    signal?: AbortSignal;
+  }): Promise<{
+    success: boolean;
+    count: number;
+    attachmentsUpdated?: number;
+    lastPasswordChangedAt?: string;
+  }> {
     const CHUNK_SIZE = 250;
-    const { items, stagedAttachmentTokens, kdfIterations, kdfSalt, rotationId } = payload;
+    const { items, stagedAttachmentTokens, kdfIterations, kdfSalt, rotationId, signal } = payload;
+
+    const assertNotAborted = () => {
+      if (signal?.aborted) {
+        throw new Error("Password rotation was cancelled.");
+      }
+    };
+
+    const runCommit = async (bodyPayload: Record<string, unknown>) => {
+      try {
+        return await this.request<{
+          success: boolean;
+          count: number;
+          attachmentsUpdated?: number;
+          lastPasswordChangedAt?: string;
+        }>("/api/vault/items/reencrypt", {
+          method: "POST",
+          signal,
+          body: JSON.stringify(bodyPayload),
+        });
+      } catch (err) {
+        if (signal?.aborted || (err as { name?: string })?.name === "AbortError") {
+          const unknownErr = new Error(
+            "Password rotation was interrupted after submission. Checking server state is required before retrying."
+          );
+          (unknownErr as { commitOutcomeUnknown?: boolean }).commitOutcomeUnknown = true;
+          throw unknownErr;
+        }
+        throw err;
+      }
+    };
+
+    assertNotAborted();
 
     // Single-request fast path when item count fits cleanly in one batch
     if (items.length <= CHUNK_SIZE) {
-      return this.request<{ success: boolean; count: number; attachmentsUpdated?: number }>("/api/vault/items/reencrypt", {
-        method: "POST",
-        body: JSON.stringify({
-          action: "commit",
-          ...(rotationId ? { rotationId } : {}),
-          items,
-          stagedAttachmentTokens,
-          kdfIterations,
-          kdfSalt,
-        }),
+      return runCommit({
+        action: "commit",
+        ...(rotationId ? { rotationId } : {}),
+        items,
+        stagedAttachmentTokens,
+        kdfIterations,
+        kdfSalt,
       });
     }
 
@@ -277,10 +373,12 @@ export class VaultrApiClient {
     const effectiveRotationId = rotationId || generateSecureId();
     const totalBatches = Math.ceil(items.length / CHUNK_SIZE);
     for (let i = 0; i < items.length; i += CHUNK_SIZE) {
+      assertNotAborted();
       const batch = items.slice(i, i + CHUNK_SIZE);
       const batchIndex = Math.floor(i / CHUNK_SIZE);
       await this.request<{ success: boolean; staged: number }>("/api/vault/items/reencrypt", {
         method: "POST",
+        signal,
         body: JSON.stringify({
           action: "stage_items",
           rotationId: effectiveRotationId,
@@ -291,18 +389,16 @@ export class VaultrApiClient {
       });
     }
 
-    return this.request<{ success: boolean; count: number; attachmentsUpdated?: number }>("/api/vault/items/reencrypt", {
-      method: "POST",
-      body: JSON.stringify({
-        action: "commit",
-        rotationId: effectiveRotationId,
-        items: [],
-        expectedBatches: totalBatches,
-        expectedItemCount: items.length,
-        stagedAttachmentTokens,
-        kdfIterations,
-        kdfSalt,
-      }),
+    assertNotAborted();
+    return runCommit({
+      action: "commit",
+      rotationId: effectiveRotationId,
+      items: [],
+      expectedBatches: totalBatches,
+      expectedItemCount: items.length,
+      stagedAttachmentTokens,
+      kdfIterations,
+      kdfSalt,
     });
   }
 

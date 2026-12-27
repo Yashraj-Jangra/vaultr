@@ -335,6 +335,15 @@ export function SettingsScreen({
   const [pinSetupSaving, setPinSetupSaving] = useState(false);
   const [pinVerifying, setPinVerifying] = useState(false);
   const [pinMsg, setPinMsg] = useState<{ text: string; ok: boolean } | null>(null);
+  const bioVerifyOpRef = useRef(0);
+  const pinVerifyOpRef = useRef(0);
+
+  useEffect(() => {
+    return () => {
+      bioVerifyOpRef.current += 1;
+      pinVerifyOpRef.current += 1;
+    };
+  }, []);
 
   // Themes & Appearance state (all default ON)
   const [activeTheme, setActiveTheme] = useState<"dark" | "light" | "midnight">(currentTheme);
@@ -619,12 +628,15 @@ export function SettingsScreen({
       }
       return;
     }
+    bioVerifyOpRef.current += 1;
+    setBioEnrolling(false);
     setShowPasswordPrompt(true);
     setPromptPassword("");
     setBioError("");
   };
 
   const executeBiometricEnrollment = async (password: string) => {
+    const opId = ++bioVerifyOpRef.current;
     setBioEnrolling(true);
     setBioError("");
     try {
@@ -637,6 +649,7 @@ export function SettingsScreen({
           resolve(res || { valid: false });
         });
       });
+      if (opId !== bioVerifyOpRef.current) return;
 
       if (!verifyRes?.valid) {
         setBioError(verifyRes?.error || "Incorrect master password.");
@@ -644,6 +657,7 @@ export function SettingsScreen({
       }
 
       const cred = await enrollBiometricUnlock(password);
+      if (opId !== bioVerifyOpRef.current) return;
       if (typeof chrome !== "undefined" && chrome.storage?.local) {
         await chrome.storage.local.set({
           vaultr_biometric_enrolled: true,
@@ -655,13 +669,17 @@ export function SettingsScreen({
           },
         });
       }
+      if (opId !== bioVerifyOpRef.current) return;
       setBiometricsEnrolled(true);
       setShowPasswordPrompt(false);
       setPromptPassword("");
     } catch (err: any) {
+      if (opId !== bioVerifyOpRef.current) return;
       setBioError(err?.message || "Biometric authentication failed or was cancelled.");
     } finally {
-      setBioEnrolling(false);
+      if (opId === bioVerifyOpRef.current) {
+        setBioEnrolling(false);
+      }
     }
   };
 
@@ -677,6 +695,8 @@ export function SettingsScreen({
       }
       return;
     }
+    pinVerifyOpRef.current += 1;
+    setPinVerifying(false);
     setPinSetupStep("prompt_password");
     setPinPromptPw("");
     setPinActivePassword("");
@@ -692,11 +712,13 @@ export function SettingsScreen({
       return;
     }
     if (pinVerifying) return;
+    const opId = ++pinVerifyOpRef.current;
+    const enteredPassword = pinPromptPw;
     setPinVerifying(true);
     setPinModalError("");
     try {
       const res = await new Promise<{ valid?: boolean; error?: string }>((resolve) => {
-        chrome.runtime.sendMessage({ type: "VERIFY_MASTER_PASSWORD", password: pinPromptPw }, (resp) => {
+        chrome.runtime.sendMessage({ type: "VERIFY_MASTER_PASSWORD", password: enteredPassword }, (resp) => {
           if (chrome.runtime.lastError) {
             resolve({ valid: false, error: chrome.runtime.lastError.message });
             return;
@@ -704,20 +726,23 @@ export function SettingsScreen({
           resolve(resp || { valid: false });
         });
       });
+      if (opId !== pinVerifyOpRef.current) return;
 
       if (!res?.valid) {
         setPinModalError(res?.error || "Incorrect master password.");
         return;
       }
 
-      setPinActivePassword(pinPromptPw);
+      setPinActivePassword(enteredPassword);
       setPinPromptPw("");
       setPinModalError("");
       setPinSetupStep("choose_pin");
       setPinSetupFirst("");
       setPinSetupConfirm("");
     } finally {
-      setPinVerifying(false);
+      if (opId === pinVerifyOpRef.current) {
+        setPinVerifying(false);
+      }
     }
   };
 
@@ -762,6 +787,8 @@ export function SettingsScreen({
   };
 
   const handleStartChangePin = () => {
+    pinVerifyOpRef.current += 1;
+    setPinVerifying(false);
     setPinSetupStep("prompt_password");
     setPinPromptPw("");
     setPinActivePassword("");
@@ -2511,6 +2538,8 @@ export function SettingsScreen({
                 className="btn btn-ghost"
                 style={{ flex: 1, height: 34, fontSize: 11, justifyContent: "center" }}
                 onClick={() => {
+                  bioVerifyOpRef.current += 1;
+                  setBioEnrolling(false);
                   setShowPasswordPrompt(false);
                   setPromptPassword("");
                   setBioError("");
@@ -2621,8 +2650,11 @@ export function SettingsScreen({
                     className="btn btn-ghost"
                     style={{ flex: 1, height: 34, fontSize: 11.5, justifyContent: "center" }}
                     onClick={() => {
+                      pinVerifyOpRef.current += 1;
+                      setPinVerifying(false);
                       setShowPinSetupModal(false);
                       setPinPromptPw("");
+                      setPinActivePassword("");
                       setPinModalError("");
                     }}
                   >
@@ -2689,7 +2721,11 @@ export function SettingsScreen({
                     className="btn btn-ghost"
                     style={{ height: 30, fontSize: 11, color: "var(--neutral-500)", padding: "0 14px" }}
                     onClick={() => {
+                      pinVerifyOpRef.current += 1;
+                      setPinVerifying(false);
                       setShowPinSetupModal(false);
+                      setPinPromptPw("");
+                      setPinActivePassword("");
                       setPinSetupFirst("");
                       setPinSetupConfirm("");
                       setPinModalError("");
@@ -2730,7 +2766,11 @@ export function SettingsScreen({
                     className="btn btn-ghost"
                     style={{ height: 30, fontSize: 11, color: "var(--neutral-500)", padding: "0 10px" }}
                     onClick={() => {
+                      pinVerifyOpRef.current += 1;
+                      setPinVerifying(false);
                       setShowPinSetupModal(false);
+                      setPinPromptPw("");
+                      setPinActivePassword("");
                       setPinSetupFirst("");
                       setPinSetupConfirm("");
                       setPinModalError("");

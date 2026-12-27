@@ -138,7 +138,7 @@ export async function POST(req: NextRequest) {
               favorite: item.favorite,
               hasTotp: item.hasTotp,
               tags: item.tags,
-              updatedAt: now,
+              updatedAt: sql`GREATEST(NOW(), COALESCE(${vaultItems.updatedAt}, to_timestamp(0)) + interval '1 millisecond')`,
             })
             .where(and(eq(vaultItems.id, item.id), eq(vaultItems.userId, user.id)))
             .returning({ id: vaultItems.id });

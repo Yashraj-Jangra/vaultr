@@ -1466,6 +1466,9 @@ chrome.runtime.onMessage.addListener((message) => {
   if (message.type === "VAULT_LOCKED") {
     removeDropdown();
     removeSavePrompt();
+    lastSubmittedUsername = "";
+    lastSubmittedPassword = "";
+    lastSubmittedDomain = "";
     clearCrossPageUsername();
     return;
   }
@@ -1996,6 +1999,123 @@ setupFormSubmitInterceptor();
 // Relays requests to the background service worker, which derives the trusted origin
 // and RP from browser sender metadata and prompts for approval inside extension-owned UI.
 
+const activeWebAuthnPorts = new Map<string, { port: chrome.runtime.Port; markSettled: () => void }>();
+
+function cancelPasskeyPort(reqId: string): void {
+  const entry = activeWebAuthnPorts.get(reqId);
+  if (entry) {
+    entry.markSettled();
+    activeWebAuthnPorts.delete(reqId);
+    try {
+      entry.port.disconnect();
+    } catch {}
+  }
+  chrome.runtime.sendMessage({ type: "CANCEL_PASSKEY_REQUEST", reqId }, () => {
+    void chrome.runtime.lastError;
+  });
+}
+
+window.addEventListener("pagehide", () => {
+  for (const reqId of Array.from(activeWebAuthnPorts.keys())) {
+    cancelPasskeyPort(reqId);
+  }
+});
+
+function relayPasskeyRequest(
+  action: "CREATE" | "GET",
+  reqId: string,
+  payload: unknown
+): void {
+  if (activeWebAuthnPorts.has(reqId)) {
+    cancelPasskeyPort(reqId);
+  }
+
+  let settled = false;
+  const markSettled = () => {
+    settled = true;
+  };
+
+  const postFallback = () => {
+    window.postMessage(
+      {
+        source: "VAULTR_WEBAUTHN_CONTENT",
+        reqId,
+        handled: false,
+        fallbackToBrowser: true,
+      },
+      "*"
+    );
+  };
+
+  let port: chrome.runtime.Port;
+  try {
+    port = chrome.runtime.connect({ name: "vaultr_passkey" });
+  } catch {
+    postFallback();
+    return;
+  }
+
+  activeWebAuthnPorts.set(reqId, { port, markSettled });
+
+  port.onMessage.addListener((res) => {
+    if (settled) return;
+    settled = true;
+    activeWebAuthnPorts.delete(reqId);
+    try {
+      port.disconnect();
+    } catch {}
+
+    if (!res) {
+      postFallback();
+      return;
+    }
+
+    if (res.userConfirmed && !res.handled && res.error) {
+      const label = action === "CREATE" ? "Passkey creation failed: " : "Passkey sign-in failed: ";
+      showInPageToast([label, { text: res.error, strong: true }], 6000);
+    } else if (res.locked) {
+      showInPageToast("VaultR is locked — continuing with browser passkey.", 5000);
+    }
+
+    window.postMessage(
+      {
+        source: "VAULTR_WEBAUTHN_CONTENT",
+        reqId,
+        handled: Boolean(res.handled),
+        userConfirmed: Boolean(res.userConfirmed),
+        useBrowser: Boolean(res.useBrowser),
+        fallbackToBrowser: Boolean(res.fallbackToBrowser),
+        cancelled: Boolean(res.cancelled),
+        credential: res.credential,
+        error: res.error,
+      },
+      "*"
+    );
+  });
+
+  port.onDisconnect.addListener(() => {
+    if (settled) return;
+    settled = true;
+    activeWebAuthnPorts.delete(reqId);
+    void chrome.runtime.lastError;
+    postFallback();
+  });
+
+  try {
+    port.postMessage({
+      type: action === "CREATE" ? "REQUEST_PASSKEY_CREATE" : "REQUEST_PASSKEY_GET",
+      reqId,
+      payload,
+    });
+  } catch {
+    if (!settled) {
+      settled = true;
+      activeWebAuthnPorts.delete(reqId);
+      postFallback();
+    }
+  }
+}
+
 window.addEventListener("message", (event) => {
   if (event.source !== window || !event.data || event.data.source !== "VAULTR_WEBAUTHN_PAGE") {
     return;
@@ -2005,83 +2125,11 @@ window.addEventListener("message", (event) => {
   if (!reqId || typeof reqId !== "string") return;
 
   if (action === "ABORT") {
-    chrome.runtime.sendMessage({ type: "CANCEL_PASSKEY_REQUEST", reqId }, () => {
-      void chrome.runtime.lastError;
-    });
+    cancelPasskeyPort(reqId);
     return;
   }
 
-  if (action === "CREATE") {
-    chrome.runtime.sendMessage({ type: "REQUEST_PASSKEY_CREATE", reqId, payload }, (res) => {
-      if (chrome.runtime.lastError || !res) {
-        window.postMessage(
-          {
-            source: "VAULTR_WEBAUTHN_CONTENT",
-            reqId,
-            handled: false,
-            fallbackToBrowser: true,
-          },
-          "*"
-        );
-        return;
-      }
-
-      if (res.userConfirmed && !res.handled && res.error) {
-        showInPageToast(["Passkey creation failed: ", { text: res.error, strong: true }], 6000);
-      } else if (res.locked) {
-        showInPageToast("VaultR is locked — continuing with browser passkey.", 5000);
-      }
-
-      window.postMessage(
-        {
-          source: "VAULTR_WEBAUTHN_CONTENT",
-          reqId,
-          handled: Boolean(res.handled),
-          userConfirmed: Boolean(res.userConfirmed),
-          useBrowser: Boolean(res.useBrowser),
-          fallbackToBrowser: Boolean(res.fallbackToBrowser),
-          cancelled: Boolean(res.cancelled),
-          credential: res.credential,
-          error: res.error,
-        },
-        "*"
-      );
-    });
-  } else if (action === "GET") {
-    chrome.runtime.sendMessage({ type: "REQUEST_PASSKEY_GET", reqId, payload }, (res) => {
-      if (chrome.runtime.lastError || !res) {
-        window.postMessage(
-          {
-            source: "VAULTR_WEBAUTHN_CONTENT",
-            reqId,
-            handled: false,
-            fallbackToBrowser: true,
-          },
-          "*"
-        );
-        return;
-      }
-
-      if (res.userConfirmed && !res.handled && res.error) {
-        showInPageToast(["Passkey sign-in failed: ", { text: res.error, strong: true }], 6000);
-      } else if (res.locked) {
-        showInPageToast("VaultR is locked — continuing with browser passkey.", 5000);
-      }
-
-      window.postMessage(
-        {
-          source: "VAULTR_WEBAUTHN_CONTENT",
-          reqId,
-          handled: Boolean(res.handled),
-          userConfirmed: Boolean(res.userConfirmed),
-          useBrowser: Boolean(res.useBrowser),
-          fallbackToBrowser: Boolean(res.fallbackToBrowser),
-          cancelled: Boolean(res.cancelled),
-          credential: res.credential,
-          error: res.error,
-        },
-        "*"
-      );
-    });
+  if (action === "CREATE" || action === "GET") {
+    relayPasskeyRequest(action, reqId, payload);
   }
 });

@@ -149,8 +149,8 @@ export function FolderSelectModal({ value, onChange }: FolderSelectModalProps) {
 
     setIsCreating(true);
     try {
-      await addCustomFolder(fullPath);
-      onChange(fullPath);
+      const canonical = await addCustomFolder(fullPath);
+      onChange(canonical || fullPath);
       setNewFolderName("");
       setCreateParent("");
       setCreating(false);

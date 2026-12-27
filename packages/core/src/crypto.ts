@@ -74,7 +74,7 @@ export function resolveKdfParams(
     Number.isFinite(rawIterations) && rawIterations >= 10_000
       ? Math.floor(rawIterations)
       : VAULTR_KDF_ITERATIONS_V1;
-  const salt = profile?.kdfSalt && profile.kdfSalt.trim().length > 0 ? profile.kdfSalt.trim() : userId;
+  const salt = typeof profile?.kdfSalt === "string" && profile.kdfSalt.length > 0 ? profile.kdfSalt : userId;
   return {
     version: iterations >= VAULTR_KDF_ITERATIONS_V2 && Boolean(profile?.kdfSalt) ? 2 : 1,
     algorithm: VAULTR_KDF_ALGORITHM,

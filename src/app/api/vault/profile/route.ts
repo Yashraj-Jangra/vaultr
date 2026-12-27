@@ -7,6 +7,12 @@ import { account, userProfiles, vaultAttachments, vaultItems } from "@/db/schema
 import { eq, and, isNull, sql, sum } from "drizzle-orm";
 import { toPublicUrl } from "@/lib/storage";
 import { VAULTR_KDF_ITERATIONS_V1 } from "@vaultr/core";
+import { z } from "zod";
+
+const ProfileOptionsSchema = z.object({
+  expectedUserId: z.string().min(1).optional(),
+  initializeOnly: z.boolean().optional(),
+});
 
 export async function GET(req: NextRequest) {
   try {
@@ -83,6 +89,17 @@ export async function POST(req: NextRequest) {
   try {
     const user = await verifyUserToken(req);
     const body = await req.json();
+    const parsedOpts = ProfileOptionsSchema.safeParse({
+      expectedUserId: body?.expectedUserId,
+      initializeOnly: body?.initializeOnly,
+    });
+    if (!parsedOpts.success) {
+      return NextResponse.json(
+        { error: "Invalid profile update options", details: parsedOpts.error.flatten().fieldErrors },
+        { status: 400 }
+      );
+    }
+
     const {
       firstName,
       lastName,
@@ -97,6 +114,14 @@ export async function POST(req: NextRequest) {
       kdfIterations,
       kdfSalt,
     } = body;
+    const { expectedUserId, initializeOnly } = parsedOpts.data;
+
+    if (expectedUserId !== undefined && expectedUserId !== user.id) {
+      return NextResponse.json(
+        { error: "Account mismatch for queued profile update" },
+        { status: 409 }
+      );
+    }
 
     if (kdfIterations !== undefined || kdfSalt !== undefined) {
       return NextResponse.json(
@@ -119,27 +144,42 @@ export async function POST(req: NextRequest) {
       ...(autoLockMinutes !== undefined && { autoLockMinutes }),
     };
 
-    const setValues = {
-      ...(firstName !== undefined && { firstName }),
-      ...(lastName !== undefined && { lastName }),
-      ...(phone !== undefined && { phone }),
-      ...(displayName !== undefined && { displayName }),
-      ...(avatarUrl !== undefined && { avatarUrl }),
-      ...(lastPasswordChangedAt !== undefined && { lastPasswordChangedAt: lastPasswordChangedAt ? new Date(lastPasswordChangedAt) : null }),
-      ...(newDeviceEmailAlert !== undefined && { newDeviceEmailAlert }),
-      ...(requireVerificationOnNew !== undefined && { requireVerificationOnNew }),
-      ...(clipboardClearSeconds !== undefined && { clipboardClearSeconds }),
-      ...(autoLockMinutes !== undefined && { autoLockMinutes }),
-    };
+    const setValues = initializeOnly
+      ? {
+          ...(firstName !== undefined && {
+            firstName: sql`CASE WHEN ${userProfiles.firstName} IS NULL OR ${userProfiles.firstName} = '' THEN ${firstName} ELSE ${userProfiles.firstName} END`,
+          }),
+          ...(displayName !== undefined && {
+            displayName: sql`CASE WHEN ${userProfiles.displayName} IS NULL OR ${userProfiles.displayName} = '' THEN ${displayName} ELSE ${userProfiles.displayName} END`,
+          }),
+        }
+      : {
+          ...(firstName !== undefined && { firstName }),
+          ...(lastName !== undefined && { lastName }),
+          ...(phone !== undefined && { phone }),
+          ...(displayName !== undefined && { displayName }),
+          ...(avatarUrl !== undefined && { avatarUrl }),
+          ...(lastPasswordChangedAt !== undefined && { lastPasswordChangedAt: lastPasswordChangedAt ? new Date(lastPasswordChangedAt) : null }),
+          ...(newDeviceEmailAlert !== undefined && { newDeviceEmailAlert }),
+          ...(requireVerificationOnNew !== undefined && { requireVerificationOnNew }),
+          ...(clipboardClearSeconds !== undefined && { clipboardClearSeconds }),
+          ...(autoLockMinutes !== undefined && { autoLockMinutes }),
+        };
 
-    const [updated] = await db
-      .insert(userProfiles)
-      .values(insertValues)
-      .onConflictDoUpdate({
-        target: userProfiles.userId,
-        set: setValues,
-      })
-      .returning();
+    const [updated] = initializeOnly && Object.keys(setValues).length === 0
+      ? await db
+          .select()
+          .from(userProfiles)
+          .where(eq(userProfiles.userId, user.id))
+          .limit(1)
+      : await db
+          .insert(userProfiles)
+          .values(insertValues)
+          .onConflictDoUpdate({
+            target: userProfiles.userId,
+            set: setValues,
+          })
+          .returning();
 
     return NextResponse.json({ success: true, profile: updated });
   } catch (err) {

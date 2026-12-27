@@ -4,7 +4,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { verifyUserToken } from "@/lib/auth/verifyUser";
 import { db } from "@/db";
 import { userProfiles, vaultAttachments, vaultItems, verification } from "@/db/schema";
-import { eq, and, inArray, like, lt, sql } from "drizzle-orm";
+import { eq, and, inArray, lt, sql } from "drizzle-orm";
 import { z } from "zod";
 import { randomUUID } from "crypto";
 import { verifyStagedAttachmentToken, type StagedAttachmentClaim } from "@/lib/rotationStageToken";
@@ -106,12 +106,15 @@ export async function POST(req: NextRequest) {
           .where(
             inArray(verification.identifier, [manifestIdent])
           );
+        const rotationPrefix = `rot-items:${user.id}:${payload.rotationId}:`;
+        const userItemsPrefix = `rot-items:${user.id}:`;
+        const userManifestPrefix = `rot-manifest:${user.id}:`;
         const expiredRotationBatches = await tx
           .select({ identifier: verification.identifier })
           .from(verification)
           .where(
             and(
-              like(verification.identifier, `rot-items:${user.id}:${payload.rotationId}:%`),
+              sql<boolean>`starts_with(${verification.identifier}, ${rotationPrefix})`,
               lt(verification.expiresAt, now)
             )
           )
@@ -121,7 +124,7 @@ export async function POST(req: NextRequest) {
         if ((manifestRow && manifestRow.expiresAt < now) || expiredRotationBatches.length > 0) {
           await tx
             .delete(verification)
-            .where(like(verification.identifier, `rot-items:${user.id}:${payload.rotationId}:%`));
+            .where(sql<boolean>`starts_with(${verification.identifier}, ${rotationPrefix})`);
           await tx.delete(verification).where(eq(verification.identifier, manifestIdent));
           throw new RotationHttpError(409, "Staged rotation expired; please restart rotation.");
         }
@@ -129,10 +132,10 @@ export async function POST(req: NextRequest) {
         // Prune unrelated expired item/manifest records cleanly
         await tx
           .delete(verification)
-          .where(and(like(verification.identifier, `rot-items:${user.id}:%`), lt(verification.expiresAt, now)));
+          .where(and(sql<boolean>`starts_with(${verification.identifier}, ${userItemsPrefix})`, lt(verification.expiresAt, now)));
         await tx
           .delete(verification)
-          .where(and(like(verification.identifier, `rot-manifest:${user.id}:%`), lt(verification.expiresAt, now)));
+          .where(and(sql<boolean>`starts_with(${verification.identifier}, ${userManifestPrefix})`, lt(verification.expiresAt, now)));
 
         if (payload.totalBatches !== undefined) {
           if (manifestRow) {
@@ -205,18 +208,36 @@ export async function POST(req: NextRequest) {
     }
 
     const oldS3KeysToDelete: string[] = [];
+    const oldCleanupRecords: Array<{ id: string; s3Key: string }> = [];
     let committedItemsCount = 0;
     let attachmentsUpdated = 0;
+    const commitTime = new Date();
 
     await db.transaction(async (tx) => {
+      // Lock user_profiles first so concurrent folder/item/attachment mutations share one lock order.
+      if (kdfIterations !== undefined || kdfSalt !== undefined || verifiedClaims.length > 0) {
+        await tx
+          .insert(userProfiles)
+          .values({ userId: user.id })
+          .onConflictDoNothing({ target: userProfiles.userId });
+
+        await tx
+          .select({ userId: userProfiles.userId })
+          .from(userProfiles)
+          .where(eq(userProfiles.userId, user.id))
+          .for("update");
+      }
+      // Capture current timestamp after waiting for locks so expiry checks stay accurate.
       const now = new Date();
+
       // 1. Collect & consume any staged item batches + manifest for this rotationId
       const itemMap = new Map<string, string>();
       if (rotationId) {
         const manifestIdent = `rot-manifest:${user.id}:${rotationId}`;
+        const rotationPrefix = `rot-items:${user.id}:${rotationId}:`;
         const [manifestRows, stagedRows] = await Promise.all([
           tx.delete(verification).where(eq(verification.identifier, manifestIdent)).returning(),
-          tx.delete(verification).where(like(verification.identifier, `rot-items:${user.id}:${rotationId}:%`)).returning(),
+          tx.delete(verification).where(sql<boolean>`starts_with(${verification.identifier}, ${rotationPrefix})`).returning(),
         ]);
 
         let manifestTotalBatches: number | null = null;
@@ -375,17 +396,61 @@ export async function POST(req: NextRequest) {
         }
       }
 
-      // 3. Update all re-encrypted vault items atomically
-      const commitTime = new Date();
+      // 3. Reconcile live vault membership when rotating KDF metadata so a settings-only
+      // commit on a nonempty vault or a snapshot missing newly added items/attachments is rejected.
+      if (kdfIterations !== undefined || kdfSalt !== undefined) {
+        const liveItemRows = await tx
+          .select({ id: vaultItems.id })
+          .from(vaultItems)
+          .where(eq(vaultItems.userId, user.id));
+        const submittedItemIds = new Set(combinedItems.map((it) => it.id));
+        const missingItems = liveItemRows.filter((row) => !submittedItemIds.has(row.id));
+        if (missingItems.length > 0) {
+          throw new RotationHttpError(
+            409,
+            "Vault items changed during rotation; please retry with the latest snapshot."
+          );
+        }
+
+        const liveAttachmentRows = await tx
+          .select({ id: vaultAttachments.id })
+          .from(vaultAttachments)
+          .where(eq(vaultAttachments.userId, user.id));
+        const claimedAttachmentIds = new Set(verifiedClaims.map((c) => c.attachmentId));
+        const missingAttachments = liveAttachmentRows.filter((row) => !claimedAttachmentIds.has(row.id));
+        if (missingAttachments.length > 0) {
+          throw new RotationHttpError(
+            409,
+            "Vault attachments changed during rotation; please retry with the latest snapshot."
+          );
+        }
+      }
+
+      // 4. Update all re-encrypted vault items atomically
       for (const item of combinedItems) {
         await tx
           .update(vaultItems)
-          .set({ encryptedBlob: item.encryptedBlob, updatedAt: commitTime })
+          .set({
+            encryptedBlob: item.encryptedBlob,
+            updatedAt: sql`GREATEST(NOW(), COALESCE(${vaultItems.updatedAt}, to_timestamp(0)) + interval '1 millisecond')`,
+          })
           .where(and(eq(vaultItems.id, item.id), eq(vaultItems.userId, user.id)));
         committedItemsCount++;
       }
 
-      // 4. Commit KDF rotation metadata atomically in the exact same transaction
+      // 5. Record durable pending S3 deletions before committing pointer switches
+      for (const oldKey of oldS3KeysToDelete) {
+        const cleanupId = randomUUID();
+        await tx.insert(verification).values({
+          id: cleanupId,
+          identifier: `rot-cleanup:${user.id}:${cleanupId}`,
+          value: JSON.stringify({ s3Key: oldKey, sizeBytes: 0 }),
+          expiresAt: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000),
+        });
+        oldCleanupRecords.push({ id: cleanupId, s3Key: oldKey });
+      }
+
+      // 6. Commit KDF rotation metadata atomically in the exact same transaction
       if (kdfIterations !== undefined || kdfSalt !== undefined) {
         await tx
           .insert(userProfiles)
@@ -406,14 +471,20 @@ export async function POST(req: NextRequest) {
       }
     });
 
-    if (oldS3KeysToDelete.length > 0) {
-      await Promise.allSettled(oldS3KeysToDelete.map((key) => deleteAttachment(key)));
+    if (oldCleanupRecords.length > 0) {
+      await Promise.allSettled(
+        oldCleanupRecords.map(async ({ id: cid, s3Key }) => {
+          await deleteAttachment(s3Key);
+          await db.delete(verification).where(eq(verification.id, cid));
+        })
+      );
     }
 
     return NextResponse.json({
       success: true,
       count: committedItemsCount,
       attachmentsUpdated,
+      lastPasswordChangedAt: commitTime.toISOString(),
     });
   } catch (err) {
     if (err instanceof Response) return err;

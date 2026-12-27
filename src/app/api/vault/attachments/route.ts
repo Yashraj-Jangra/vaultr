@@ -13,8 +13,14 @@ import { db } from "@/db";
 import { vaultAttachments, vaultItems, userProfiles } from "@/db/schema";
 import { eq, and, count, sql } from "drizzle-orm";
 import { uploadAttachment, deleteAttachment } from "@/lib/storage";
-import { parseAttachmentUpload } from "@/lib/attachmentPayload";
+import { parseAttachmentUpload, AttachmentUploadValidationError } from "@/lib/attachmentPayload";
 import { randomUUID } from "crypto";
+import { z } from "zod";
+
+const AttachmentsQuerySchema = z.object({
+  all: z.enum(["0", "1"]).optional(),
+  vaultItemId: z.string().min(1).optional(),
+});
 
 const MAX_FILE_BYTES      = 25 * 1024 * 1024; // 25 MB (encrypted blob)
 const MAX_PER_VAULT_ITEM  = 10;               // max attachments per entry
@@ -26,7 +32,15 @@ export async function POST(req: NextRequest) {
   try {
     const user = await verifyUserToken(req);
 
-    const parsed = await parseAttachmentUpload(req);
+    let parsed;
+    try {
+      parsed = await parseAttachmentUpload(req);
+    } catch (parseErr) {
+      if (parseErr instanceof AttachmentUploadValidationError) {
+        return NextResponse.json({ error: parseErr.message }, { status: 400 });
+      }
+      throw parseErr;
+    }
     const vaultItemId = parsed.vaultItemId;
     const storedEncryptedName = parsed.encryptedName;
     const mimeType = parsed.mimeType;
@@ -155,6 +169,15 @@ export async function POST(req: NextRequest) {
           })
           .returning();
 
+        // Advance the parent item's revision so conditional undo deletes cannot
+        // cascade-remove an item that gained an attachment after creation.
+        await tx
+          .update(vaultItems)
+          .set({
+            updatedAt: sql`GREATEST(NOW(), COALESCE(${vaultItems.updatedAt}, to_timestamp(0)) + interval '1 millisecond')`,
+          })
+          .where(and(eq(vaultItems.id, targetVaultItemId), eq(vaultItems.userId, user.id)));
+
         return created;
       });
 
@@ -191,8 +214,18 @@ export async function POST(req: NextRequest) {
 export async function GET(req: NextRequest) {
   try {
     const user        = await verifyUserToken(req);
-    const all         = req.nextUrl.searchParams.get("all") === "1";
-    const vaultItemId = req.nextUrl.searchParams.get("vaultItemId");
+    const parsedQuery = AttachmentsQuerySchema.safeParse({
+      all: req.nextUrl.searchParams.get("all") ?? undefined,
+      vaultItemId: req.nextUrl.searchParams.get("vaultItemId") ?? undefined,
+    });
+    if (!parsedQuery.success) {
+      return NextResponse.json(
+        { error: "Invalid query parameters", details: parsedQuery.error.flatten().fieldErrors },
+        { status: 400 }
+      );
+    }
+    const all         = parsedQuery.data.all === "1";
+    const vaultItemId = parsedQuery.data.vaultItemId ?? null;
 
     if (all) {
       const attachments = await db

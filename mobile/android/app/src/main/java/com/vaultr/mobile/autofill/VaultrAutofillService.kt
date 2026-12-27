@@ -124,7 +124,13 @@ class VaultrAutofillService : AutofillService() {
             return
         }
 
-        val saved = StructureParser.parseForSave(contexts.last().structure)
+        val saved = StructureParser.parseForSave(contexts)
+        if (saved.hasDomainConflict) {
+            Log.w(TAG, "Ignoring save request due to conflicting web domains across frames")
+            callback.onSuccess()
+            return
+        }
+
         val destination = saved.webDomain?.takeIf { it.isNotBlank() }
             ?: saved.packageName?.takeIf { it.isNotBlank() }?.let { "androidapp:$it" }
 
@@ -143,7 +149,12 @@ class VaultrAutofillService : AutofillService() {
             password = saved.password,
             urls = listOf(destination)
         )
-        AutofillCredentialStore.savePendingLogin(pendingItem, applicationContext)
+        val persisted = AutofillCredentialStore.savePendingLogin(pendingItem, applicationContext)
+        if (!persisted) {
+            Log.e(TAG, "Failed to persist captured autofill credentials for $destination")
+            callback.onFailure("Failed to persist captured credentials securely")
+            return
+        }
         Log.d(TAG, "Queued captured autofill credentials for $destination")
         callback.onSuccess()
     }

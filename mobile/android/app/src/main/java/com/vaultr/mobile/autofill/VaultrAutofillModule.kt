@@ -165,14 +165,14 @@ class VaultrAutofillModule(private val reactContext: ReactApplicationContext) :
     }
 
     @ReactMethod
-    fun syncCredentials(jsonString: String, timeoutMinutes: Double, promise: Promise) {
+    fun syncCredentials(jsonString: String, timeoutMinutes: Double, ownerUserId: String, promise: Promise) {
         try {
             val timeoutMs = when {
                 timeoutMinutes < 0.0 -> -1L
                 timeoutMinutes == 0.0 -> 0L
                 else -> (timeoutMinutes * 60 * 1000).toLong()
             }
-            AutofillCredentialStore.syncCredentials(reactContext, jsonString, timeoutMs)
+            AutofillCredentialStore.syncCredentials(reactContext, jsonString, timeoutMs, ownerUserId)
             val count = AutofillCredentialStore.getCount()
             val intent = Intent(ACTION_AUTOFILL_UNLOCKED).apply {
                 setPackage(reactContext.packageName)
@@ -221,11 +221,15 @@ class VaultrAutofillModule(private val reactContext: ReactApplicationContext) :
     @ReactMethod
     fun clearCredentials(promise: Promise) {
         try {
-            AutofillCredentialStore.clear(reactContext)
+            val cleared = AutofillCredentialStore.clear(reactContext)
             val intent = Intent(ACTION_AUTOFILL_UNLOCKED).apply {
                 setPackage(reactContext.packageName)
             }
             reactContext.sendBroadcast(intent)
+            if (!cleared) {
+                promise.reject("CLEAR_ERROR", "Failed to clear autofill credential cache")
+                return
+            }
             promise.resolve(true)
         } catch (e: Exception) {
             promise.reject("CLEAR_ERROR", e.message, e)
@@ -253,9 +257,9 @@ class VaultrAutofillModule(private val reactContext: ReactApplicationContext) :
     }
 
     @ReactMethod
-    fun getPendingPasskeys(promise: Promise) {
+    fun getPendingPasskeys(ownerUserId: String, promise: Promise) {
         try {
-            val pending = AutofillCredentialStore.getPendingPasskeys(reactContext)
+            val pending = AutofillCredentialStore.getPendingPasskeys(reactContext, ownerUserId)
             val array = Arguments.createArray()
             for (item in pending) {
                 val map = Arguments.createMap().apply {
@@ -283,14 +287,14 @@ class VaultrAutofillModule(private val reactContext: ReactApplicationContext) :
     }
 
     @ReactMethod
-    fun acknowledgePendingPasskeys(ids: ReadableArray, promise: Promise) {
+    fun acknowledgePendingPasskeys(ids: ReadableArray, ownerUserId: String, promise: Promise) {
         try {
             val idList = mutableListOf<String>()
             for (i in 0 until ids.size()) {
                 val id = ids.getString(i)
                 if (!id.isNullOrBlank()) idList.add(id)
             }
-            AutofillCredentialStore.acknowledgePendingPasskeys(idList, reactContext)
+            AutofillCredentialStore.acknowledgePendingPasskeys(idList, reactContext, ownerUserId)
             promise.resolve(true)
         } catch (e: Exception) {
             promise.reject("ACK_PENDING_PASSKEYS_ERROR", e.message, e)
@@ -298,9 +302,9 @@ class VaultrAutofillModule(private val reactContext: ReactApplicationContext) :
     }
 
     @ReactMethod
-    fun getPendingLogins(promise: Promise) {
+    fun getPendingLogins(ownerUserId: String, promise: Promise) {
         try {
-            val pending = AutofillCredentialStore.getPendingLogins(reactContext)
+            val pending = AutofillCredentialStore.getPendingLogins(reactContext, ownerUserId)
             val array = Arguments.createArray()
             for (item in pending) {
                 val map = Arguments.createMap().apply {
@@ -319,14 +323,14 @@ class VaultrAutofillModule(private val reactContext: ReactApplicationContext) :
     }
 
     @ReactMethod
-    fun acknowledgePendingLogins(ids: ReadableArray, promise: Promise) {
+    fun acknowledgePendingLogins(ids: ReadableArray, ownerUserId: String, promise: Promise) {
         try {
             val idList = mutableListOf<String>()
             for (i in 0 until ids.size()) {
                 val id = ids.getString(i)
                 if (!id.isNullOrBlank()) idList.add(id)
             }
-            AutofillCredentialStore.acknowledgePendingLogins(idList, reactContext)
+            AutofillCredentialStore.acknowledgePendingLogins(idList, reactContext, ownerUserId)
             promise.resolve(true)
         } catch (e: Exception) {
             promise.reject("ACK_PENDING_LOGINS_ERROR", e.message, e)

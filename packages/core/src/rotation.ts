@@ -30,6 +30,7 @@ export async function rotateVaultCredentials(
 ): Promise<{
   reEncryptedItems: Array<{ id: string; encryptedBlob: string }>;
   attachmentsCount: number;
+  lastPasswordChangedAt?: string;
 }> {
   const {
     oldKey,
@@ -88,22 +89,26 @@ export async function rotateVaultCredentials(
   }
 
   ensureNotAborted();
+  let lastPasswordChangedAt: string | undefined;
   if (
     reEncryptedItems.length > 0 ||
     stagedAttachmentTokens.length > 0 ||
     kdfIterations !== undefined
   ) {
-    await api.reencryptVault({
+    const commitRes = await api.reencryptVault({
       rotationId,
       items: reEncryptedItems,
       ...(stagedAttachmentTokens.length > 0 ? { stagedAttachmentTokens } : {}),
       ...(kdfIterations !== undefined ? { kdfIterations } : {}),
       ...(kdfSalt !== undefined ? { kdfSalt } : {}),
+      ...(signal ? { signal } : {}),
     });
+    lastPasswordChangedAt = commitRes.lastPasswordChangedAt;
   }
 
   return {
     reEncryptedItems,
     attachmentsCount: attachments.length,
+    ...(lastPasswordChangedAt ? { lastPasswordChangedAt } : {}),
   };
 }

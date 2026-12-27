@@ -86,7 +86,7 @@ import { ImportPreviewModal } from "@/components/vault/ImportPreviewModal";
 
 export default function DataSettingsPage() {
   const { user } = useAuth();
-  const { items, ensureKdfParams, encryptData, decryptItem, batchAction, fetchItems } = useVault();
+  const { items, isLocked, ensureKdfParams, encryptData, decryptItem, batchAction, fetchItems } = useVault();
 
   // Export state
   const [exporting, setExporting] = useState(false);
@@ -295,8 +295,23 @@ export default function DataSettingsPage() {
       const parsed = JSON.parse(jsonStr);
       if (!Array.isArray(parsed.items)) throw new Error("Invalid export file format.");
 
-      // Support both portable v2 (`payload` re-encrypted for active vault) and legacy v1 (`encryptedBlob`)
+      // Support both portable v2 (`payload` re-encrypted for active vault) and legacy v1 (`encryptedBlob`).
+      // For legacy v1 blobs, verify the active vault key can decrypt them before importing so a
+      // rotated v2 vault never silently stores unreadable legacy ciphertext.
       const validItems = parsed.items.filter((i: any) => i.payload !== undefined || i.encryptedBlob);
+      const legacyItems = validItems.filter((i: any) => i.payload === undefined && i.encryptedBlob);
+      if (legacyItems.length > 0) {
+        if (isLocked) {
+          throw new Error("Unlock your vault before restoring a legacy encrypted backup.");
+        }
+        try {
+          await decryptItem(legacyItems[0].encryptedBlob);
+        } catch {
+          throw new Error(
+            "This legacy encrypted backup uses an older vault encryption key that does not match your current vault. Re-export using a portable v2 backup from the original key before importing."
+          );
+        }
+      }
       const CHUNK_SIZE = 50;
       let totalInserted = 0;
 
@@ -609,7 +624,12 @@ export default function DataSettingsPage() {
       if (!res.ok) throw new Error(data.error || "Failed to schedule deletion");
 
       setScheduledDeleteAt(data.scheduledDeleteAt);
-      setDeleteMsg({ text: "Vault deletion scheduled. An alert email was dispatched.", ok: true });
+      setDeleteMsg({
+        text: data.emailDispatched
+          ? "Vault deletion scheduled. An alert email was dispatched."
+          : "Vault deletion scheduled. No alert email was sent (SMTP is not configured or delivery failed).",
+        ok: true,
+      });
       setDeleteConfirm("");
       setMasterPasswordInput("");
     } catch (err: any) {
@@ -821,7 +841,7 @@ export default function DataSettingsPage() {
                       <p className="text-[12px] text-amber-400/80 leading-relaxed">
                         {new Date() >= new Date(scheduledDeleteAt)
                           ? "The 24-hour waiting period has completed. You may now permanently wipe all vault data."
-                          : `Scheduled for ${new Date(scheduledDeleteAt).toLocaleString()}. An alert email was dispatched. You can cancel this request anytime before the timer completes.`}
+                          : `Scheduled for ${new Date(scheduledDeleteAt).toLocaleString()}. An email notification was requested if SMTP is configured. You can cancel this request anytime before the timer completes.`}
                       </p>
                     </div>
                   </div>

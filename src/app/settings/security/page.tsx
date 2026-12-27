@@ -475,6 +475,7 @@ export default function SecuritySettingsPage() {
     if (oldPw === newPw) return setPwMsg({ text: "New master password must differ from the old one.", ok: false });
 
     setPwChanging(true);
+    let submittedSalt: string | null = null;
 
     try {
       const currentKdf = await ensureKdfParams();
@@ -494,6 +495,7 @@ export default function SecuritySettingsPage() {
       }
 
       const nextSalt = generateKdfSalt();
+      submittedSalt = nextSalt;
       const nextIterations = VAULTR_KDF_ITERATIONS_V2;
       const newKey = await deriveKey(newPw, nextSalt, nextIterations);
 
@@ -505,7 +507,7 @@ export default function SecuritySettingsPage() {
         baseUrl: typeof window !== "undefined" ? window.location.origin : "",
       });
 
-      const { reEncryptedItems, attachmentsCount } = await rotateVaultCredentials({
+      const { reEncryptedItems, attachmentsCount, lastPasswordChangedAt: committedAt } = await rotateVaultCredentials({
         oldKey,
         newKey,
         items,
@@ -522,7 +524,7 @@ export default function SecuritySettingsPage() {
       if (signal.aborted) return;
       await applyRotatedKey(newKey, { iterations: nextIterations, salt: nextSalt }, reEncryptedItems);
 
-      const now = new Date().toISOString();
+      const now = committedAt || new Date().toISOString();
       setLastChanged(now);
 
       const activeCount = items.filter(i => !i.deletedAt).length;
@@ -542,7 +544,30 @@ export default function SecuritySettingsPage() {
       setOldPw(""); setNewPw(""); setConfirmPw(""); setPwProgress(0);
       setPwMsg({ text: msgText, ok: true });
     } catch (err) {
-      setPwMsg({ text: (err as Error).message || "An error occurred.", ok: false });
+      const typedErr = err as Error & { commitOutcomeUnknown?: boolean };
+      if (typedErr?.commitOutcomeUnknown) {
+        try {
+          const profRes = await fetch("/api/vault/profile", { credentials: "include" });
+          if (profRes.ok) {
+            const prof = await profRes.json();
+            if (prof?.kdfSalt && prof?.kdfIterations && submittedSalt && prof.kdfSalt === submittedSalt) {
+              setPwMsg({
+                text: "Master password change completed on the server before the session was interrupted. Please unlock with your new master password.",
+                ok: true,
+              });
+              return;
+            }
+          }
+        } catch {
+          // Fall through to honest unknown-outcome message
+        }
+        setPwMsg({
+          text: "Password rotation was interrupted after submission. Verify which master password unlocks your vault before retrying.",
+          ok: false,
+        });
+        return;
+      }
+      setPwMsg({ text: typedErr?.message || "An error occurred.", ok: false });
     } finally {
       setPwChanging(false);
     }
